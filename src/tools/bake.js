@@ -70,6 +70,7 @@ export async function bakeLight({ renderer, scene, atmosphere, sky }) {
   if (!renderer.backend.isWebGPUBackend) throw new Error('The light is measured with WebGPU.');
   renderer.setAnimationLoop(null);
   shared.uBounce.value = 0;
+  shared.uGlints.value = 0;
   const fill = scene.children.find((o) => o.isHemisphereLight);
   const file = { times: KEY_TIMES, grids: Object.fromEntries(Object.keys(GRIDS).map((name) => [name, []])) };
 

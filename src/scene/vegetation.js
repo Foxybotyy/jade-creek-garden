@@ -375,7 +375,7 @@ function createSorrel(underlay) {
   items.forEach((list, i) => underlay.add(within(13, patches(clumps[i], mat, list, 7))));
 }
 
-function createSedge(underlay) {
+function createSedge(group) {
   const r = rng(900);
   const blades = [];
   for (let i = 0; i < 34; i++) {
@@ -409,7 +409,7 @@ function createSedge(underlay) {
       list.push({ x, z, y: terrainHeight(x, z) - 0.02, s: r.range(0.14, 0.36), ry: r() * 6.3, color: r.pick(tones) });
     }
   }
-  underlay.add(within(20, patches(mergeGeometries(blades), mat, list, 14)));
+  group.add(within(20, patches(mergeGeometries(blades), mat, list, 14)));
 }
 
 function createFoliageMass(group) {
@@ -563,7 +563,7 @@ export function createVegetation() {
   createFerns(group);
   createMoss(underlay);
   createSorrel(underlay);
-  createSedge(underlay);
+  createSedge(group);
   createFoliageMass(group);
   return { group, underlay };
 }

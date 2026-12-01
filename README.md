@@ -40,8 +40,12 @@ leaf and turn of the first maple leaf sends rings across the water that drift wi
 bounce off the boulders and gather the light on the gravel below. Only the stretch of creek around
 what you are looking at is simulated.
 
+In the creek's reflections, things close to the water stay joined to their own image while the
+treetops and sky swim in the ripples. Fireflies show in the water at dusk, and sunlight thrown up
+off the surface plays in a moving net under the bridge and along the veranda.
+
 To compare, add any of these to the address: `?webgl` (use WebGL 2), `?noao`, `?noshafts`, `?notaa`,
-`?nobounce`, `?noripples`.
+`?nobounce`, `?noripples`, `?noglints` (no light thrown up off the water).
 
 ## Controls
 
@@ -114,7 +118,7 @@ npm run assets
 | Path | Contents |
 | --- | --- |
 | `src/core/layout.js` | Creek outline, depth, boulders, current, bridge, tea house and path positions |
-| `src/core/tsl.js` | Shared shader values, noise, dappled sunlight, caustics, floating-leaf shadows |
+| `src/core/tsl.js` | Shared shader values, noise, dappled sunlight, caustics, light off the water, floating-leaf shadows |
 | `src/core/shading.js` | Materials: scanned stone, wet stone, moss, weathering, wind, leaf glow |
 | `src/core/probes.js` | Bounced light: where it is measured and how surfaces read it |
 | `src/tools/bake.js` | The measuring itself, run by `npm run light` |

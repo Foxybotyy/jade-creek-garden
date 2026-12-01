@@ -118,6 +118,20 @@ export function createFireflies() {
   sprite.count = COUNT;
   sprite.frustumCulled = false;
 
+  // The same fireflies once more, seen only by the creek's mirror: there they
+  // are hidden by the mirror's own depth, and brighter, as the ripples spread them.
+  const k = length(uv().sub(0.5)).mul(2);
+  const reflectedMat = mat.clone();
+  reflectedMat.depthTest = true;
+  reflectedMat.positionNode = drift;
+  reflectedMat.scaleNode = mat.scaleNode;
+  reflectedMat.colorNode = vec4(vec3(1.25, 2.1, 0.42).mul(exp(k.mul(k).mul(-9)).mul(2.8)).mul(glow)
+    .mul(uniforms.uAmount).mul(ramp(1, 0.6, k)), 1);
+  const reflected = new THREE.Sprite(reflectedMat);
+  reflected.count = COUNT;
+  reflected.frustumCulled = false;
+  reflected.layers.set(2);
+
   /** Drawn after the garden, hidden wherever it stands in front. */
   function hideBehind(sceneDistance) {
     const k = length(uv().sub(0.5)).mul(2);
@@ -127,5 +141,5 @@ export function createFireflies() {
     mat.colorNode = vec4(light, 1);
     mat.needsUpdate = true;
   }
-  return { sprite, uniforms, hideBehind };
+  return { sprite, reflected, uniforms, hideBehind };
 }

@@ -9,7 +9,7 @@ import {
   faceDirection, materialColor, materialRoughness, materialMetalness, materialEmissive, materialNormal, diffuseColor,
   instanceColor, pmremTexture, materialEnvRotation, materialEnvIntensity, PI,
 } from 'three/tsl';
-import { shared, environment, noise3, sunMask, ramp } from './tsl.js';
+import { shared, environment, noise3, sunMask, ramp, waterGlints } from './tsl.js';
 import { probeLight } from './probes.js';
 
 export { shared, environment, noise3, sunMask, ramp };
@@ -65,10 +65,17 @@ class GardenMaterial extends THREE.MeshStandardNodeMaterial {
     this.gardenShadeNode = null;
     this.gardenGlossNode = null;
     this.gardenBounceNode = null;
+    this.gardenGlintsNode = null;
   }
 
   setupLightingModel() {
     return new GardenLighting(this);
+  }
+
+  setupMaterialLightings(builder) {
+    const list = super.setupMaterialLightings(builder);
+    if (this.gardenGlintsNode) list.push(new THREE.IrradianceNode(this.gardenGlintsNode));
+    return list;
   }
 }
 
@@ -246,6 +253,7 @@ function wetted(c, g) {
  *   roughness(g), normal()                 replace the roughness or normal
  *   ownAo                                  apply g.ao set by color()
  *   bounce (0..1)                          how much the measured bounced light counts
+ *   glints: false                          never lit from below by the water
  */
 function dressUp(material, opts) {
   const { triplanar: tri, weather, wet, moss = 0, sway, translucency = 0, coverage, gloss, upright, color: grain, ownAo } = opts;
@@ -314,6 +322,7 @@ function dressUp(material, opts) {
   if (!shiny) material.gardenBounce = share;
   if (shiny) {
     if (share !== 1) material.gardenBounceNode = float(share);
+    if (opts.glints !== false) material.gardenGlintsNode = waterGlints(positionWorld, normalWorld);
     if (surface || aged || ownAo) material.gardenAoNode = g.ao;
     if (aged) material.gardenShadeNode = attribute('aWeather', 'vec4').x;
     if (gloss !== undefined) material.gardenGlossNode = float(gloss);

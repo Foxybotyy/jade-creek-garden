@@ -109,7 +109,7 @@ export function createPipeline(renderer, { scene, camera, sun, water, ripples, f
   // ---- the creek, drawn over a copy of the garden it can look into
   const waterScene = new THREE.Scene();
   waterScene.add(water.mesh);
-  water.connect(shaded, distanceAt);
+  water.connect(shaded, distanceAt, !off('taa'));
   const waterPass = pass(waterScene, camera, { depthBuffer: false });
   const surface = waterPass.getTextureNode('output');
 
@@ -183,7 +183,7 @@ export function createPipeline(renderer, { scene, camera, sun, water, ripples, f
     renderer.setPixelRatio(ratio);
     renderer.setSize(width, height, false); // CSS keeps the canvas filling the window
     renderer.getDrawingBufferSize(size);
-    water.reflectionTarget.setSize(Math.max(2, Math.round(size.x * 0.6)), Math.max(2, Math.round(size.y * 0.6)));
+    water.reflectionTarget.setSize(Math.max(2, Math.round(size.x * 0.68)), Math.max(2, Math.round(size.y * 0.68)));
   }
 
   function render() {

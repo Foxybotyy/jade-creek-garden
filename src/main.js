@@ -55,6 +55,7 @@ async function start() {
 
   // A little of the open-sky light stays in, so deep shade never turns to mud.
   shared.uBounce.value = assets.bounce && !params.has('nobounce') ? 0.85 : 0;
+  if (params.has('noglints')) shared.uGlints.value = 0;
   const sun = createSun();
   const water = createWater();
   await breathe();
@@ -86,6 +87,7 @@ async function start() {
   sky.uniforms.uRotation.value = FOREST_TURN;
   scene.add(sky.mesh);
   const fireflies = createFireflies();
+  scene.add(fireflies.reflected);
 
   // Fine ground detail that is only worth drawing near the viewer.
   const detail = [];

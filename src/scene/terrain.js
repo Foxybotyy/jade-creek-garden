@@ -113,6 +113,8 @@ export function createTerrain() {
       roughness: () => groundRough,
       normal: () => transformNormalByViewMatrix(groundNormal, cameraViewMatrix),
       ownAo: true,
+      // The ground faces up, and has no texture slot to spare.
+      glints: false,
     },
   );
   const mesh = new THREE.Mesh(geo, mat);

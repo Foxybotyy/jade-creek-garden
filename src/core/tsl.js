@@ -3,7 +3,7 @@
 import * as THREE from 'three';
 import {
   Fn, If, Loop, uniform, uniformArray, texture, vec2, vec3, float, mix, smoothstep, sin, cos,
-  fract, floor, max, min, clamp, distance, atan, dFdx, dFdy, screenCoordinate, dot,
+  fract, floor, max, min, clamp, distance, atan, dFdx, dFdy, screenCoordinate, dot, step, exp,
 } from 'three/tsl';
 import { dappleTexture } from './textures.js';
 
@@ -20,7 +20,11 @@ export const shared = {
   uCaustic: uniform(1),
   uBounce: uniform(0), // share of the sky light replaced by the measured bounced light
   uBounceGain: uniform(1),
+  uGlints: uniform(1), // strength of the sunlight the water throws upward
 };
+
+/** The creek's current and depth, set when the water is made. */
+export const creek = { flow: null, area: null };
 
 // x, z, radius, strength of leaves floating on the surface (they cast shadows).
 export const floaters = Array.from({ length: MAX_FLOATERS }, () => new THREE.Vector4(0, 100, 0, 0));
@@ -79,6 +83,35 @@ export const noise3 = Fn(([x]) => {
 
 /** Interleaved gradient noise, for dithering the number of samples. */
 export const dither = (at = screenCoordinate.xy) => fract(fract(dot(at, vec2(0.06711056, 0.00583715))).mul(52.9829189));
+
+/**
+ * Sunlight thrown up off the ripples: the wavering net of light that plays under
+ * a bridge, along eaves and on the undersides of leaves and stones near water.
+ */
+export const waterGlints = Fn(([wp, n]) => {
+  const { uTime, uSunDir, uSunLight, uCaustic, uDapple, uGlints } = shared;
+  const light = vec3(0).toVar();
+  const facing = smoothstep(-0.2, 0.7, n.y.negate()).toVar();
+  If(facing.greaterThan(0.001).and(wp.y.greaterThan(0.015)).and(wp.y.lessThan(3.2)), () => {
+    // Follow the sunbeam back down to the spot of water that mirrored it.
+    const from = wp.xz.add(uSunDir.xz.div(max(uSunDir.y, 0.3)).mul(wp.y)).toVar();
+    const { xMin, zMin, xMax, zMax } = creek.area;
+    const there = from.sub(vec2(xMin, zMin)).div(vec2(xMax - xMin, zMax - zMin)).toVar();
+    const wet = smoothstep(0.004, 0.05, texture(creek.flow, there).level(float(0)).a)
+      .mul(step(0, there.x)).mul(step(there.x, 1)).mul(step(0, there.y)).mul(step(there.y, 1));
+    const net = (scale, drift) => texture(causticTarget.texture, from.mul(scale).add(drift.mul(uTime))).level(float(0.8)).r;
+    const a = net(0.62, vec2(0.021, 0.055)), b = net(0.97, vec2(-0.034, 0.081));
+    const weave = smoothstep(0.1, 0.46, min(a, b).mul(0.75).add(a.add(b).mul(0.25))).mul(1.8).add(0.12);
+    // Only water standing in sunshine has any light to throw.
+    const canopy = from.add(uSunDir.xz.div(max(uSunDir.y, 0.28)).mul(3.2));
+    const gaps = texture(dappleMap, canopy.mul(0.115)).level(float(1)).r.mul(0.72)
+      .add(texture(dappleMap, canopy.mul(0.29).add(vec2(0.31, 0.67))).level(float(1)).g.mul(0.5));
+    const sunny = mix(float(1), smoothstep(0.08, 0.7, gaps).mul(1.2).add(0.15), uDapple);
+    const fade = smoothstep(0.015, 0.09, wp.y).mul(exp(wp.y.mul(-0.5)));
+    light.assign(uSunLight.mul(weave).mul(sunny).mul(wet).mul(facing).mul(fade).mul(uCaustic).mul(uGlints).mul(0.68));
+  });
+  return light;
+});
 
 /**
  * How much sunlight reaches a world position: gaps in the canopy, caustics

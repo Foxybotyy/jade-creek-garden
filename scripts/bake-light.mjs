@@ -44,12 +44,15 @@ try {
   await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
   let id = 0;
   const pending = new Map();
+  let failure = null; // the first graphics error: the measurement is wrong after one
   socket.onmessage = ({ data }) => {
     const message = JSON.parse(data);
     if (message.id) pending.get(message.id)?.(message);
     else if (message.method === 'Runtime.consoleAPICalled') {
       const text = message.params.args.map((a) => a.value ?? a.description).join(' ');
-      if (text.startsWith('light:') || message.params.type === 'error') console.log(text.slice(0, 600));
+      if (message.params.type === 'error') {
+        if (!failure) console.log((failure = text).slice(0, 600));
+      } else if (text.startsWith('light:')) console.log(text);
     }
   };
   const send = (method, params = {}) => new Promise((resolve) => {
@@ -73,6 +76,7 @@ try {
   if (!ready) throw new Error('The garden did not load.');
 
   const text = await evaluate('window.__garden.bakeLight()');
+  if (failure) throw new Error('The graphics card reported errors, so nothing was saved.');
   mkdirSync(join(root, 'public/assets/gi'), { recursive: true });
   writeFileSync(join(root, 'public/assets/gi/probes.json'), text);
   console.log(`public/assets/gi/probes.json  ${(text.length / 1024).toFixed(0)} kB`);

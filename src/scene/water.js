@@ -4,9 +4,9 @@ import * as THREE from 'three';
 import {
   Fn, If, Loop, uniform, uniformArray, texture, attribute, vec2, vec3, vec4, float, mix, smoothstep, step, abs,
   pow, clamp, normalize, length, dot, max, min, sin, exp, sqrt, fract, log2, sign, cameraPosition, cameraViewMatrix,
-  positionWorld, positionView, positionGeometry, screenUV, screenCoordinate, screenSize,
+  positionWorld, positionView, positionGeometry, screenUV, screenCoordinate, screenSize, getViewPosition,
 } from 'three/tsl';
-import { shared, dappleMap, rippleAt, ramp, dither } from '../core/tsl.js';
+import { shared, creek, dappleMap, rippleAt, ramp, dither } from '../core/tsl.js';
 import { rippleTexture } from '../core/textures.js';
 import { BOULDERS, flowAt, terrainHeight } from '../core/layout.js';
 import { rng } from '../core/noise.js';
@@ -52,7 +52,7 @@ const RIPPLE_SLOPE = 0.55; // how steeply the simulated rings tilt the surface
 const LAMPLIGHT = vec3(0.5, 0.4, 0.1);
 
 /** The colour of the water surface. */
-function surfaceNode({ flowMap, ripple, mirrorMap, boulders, boulderDir, u, sceneColour, distanceAt }) {
+function surfaceNode({ flowMap, ripple, mirror: seenIn, boulders, boulderDir, u, sceneColour, distanceAt }) {
   const { uTime, uWind, uSunDir, uDapple } = shared;
   const slopeAt = (at) => texture(ripple, at).rg.mul(2).sub(1);
 
@@ -171,16 +171,33 @@ function surfaceNode({ flowMap, ripple, mirrorMap, boulders, boulderDir, u, scen
 
     // The mirrored garden, pulled into vertical streaks by the ripples.
     const flipped = vec2(screen.x.oneMinus(), screen.y);
-    const sway = vec2(soft.x.mul(0.55), soft.y.mul(0.85)).div(dist.mul(0.07).add(1));
+    // How far the light travelled before it struck the water decides how much a
+    // ripple can shift it: things touching the creek stay joined to their image,
+    // while the treetops and sky swim.
+    const beyond = (at) => {
+      const d = texture(seenIn.depth, at).x;
+      const away = length(getViewPosition(at, d, u.uUnproject)).sub(dist);
+      return mix(max(away, 0), float(60), step(0.99999, d));
+    };
+    const full = vec2(soft.x.mul(0.62), soft.y.mul(0.95));
+    const near = beyond(flipped).toVar();
+    // Looked at twice, so that a nearby edge is never dragged away by what is behind it.
+    const reached = min(near, beyond(flipped.add(full.mul(near.div(near.add(dist)))))).toVar();
+    const freedom = reached.div(reached.add(dist.mul(0.9)).add(0.08)).toVar();
+    const sway = full.mul(freedom.mul(1.15)).div(dist.mul(0.025).add(1));
     const uvM = flipped.add(sway).toVar();
-    const stretch = length(glide).mul(0.075).add(shallow.mul(0.006)).add(0.0035).mul(u.uGlow.mul(0.8).add(0.65)).toVar();
+    const stretch = length(glide).mul(0.075).add(shallow.mul(0.006)).add(0.0035).mul(u.uGlow.mul(0.8).add(0.65))
+      .mul(freedom.mul(1.05).add(0.2)).toVar();
     const mirror = vec3(0).toVar(), peak = vec3(0).toVar();
     let total = 0;
-    const jig = dither(screenCoordinate.yx).sub(0.5).toVar();
+    // The sample spacing is shuffled every frame, and the anti-aliasing averages
+    // the frames, which keeps the streaks smooth rather than grainy.
+    const shuffle = u.uFrame.mul(5.588238);
+    const jig = dither(screenCoordinate.yx.add(shuffle)).sub(0.5).toVar();
     const soften = clamp(log2(max(stretch.mul(screenSize.y).mul(0.24), 1)), 0, 2.6).toVar();
     for (let i = -4; i <= 4; i++) {
       const o = float(i).add(jig.mul(0.8)).div(4).toVar();
-      const sample = texture(mirrorMap, uvM.add(vec2(0, o.mul(stretch).mul(1.8)))).level(soften).rgb.toVar();
+      const sample = texture(seenIn.colour, uvM.add(vec2(0, o.mul(stretch).mul(1.8)))).level(soften).rgb.toVar();
       const w = abs(o).mul(-0.82).add(1).toVar();
       mirror.addAssign(sample.mul(w));
       peak.assign(max(peak, sample.mul(w)));
@@ -190,7 +207,7 @@ function surfaceNode({ flowMap, ripple, mirrorMap, boulders, boulderDir, u, scen
     mirror.addAssign(max(peak.sub(0.75), 0).mul(0.2).mul(u.uGlow));
 
     const cosine = max(dot(n, V), 0);
-    const fresnel = clamp(pow(cosine.oneMinus(), 4.6).mul(1.25).add(0.03), u.uGlow.mul(0.12).add(0.075), 0.72).toVar();
+    const fresnel = clamp(pow(cosine.oneMinus(), 4.6).mul(1.25).add(0.03), u.uGlow.mul(0.12).add(0.075), 0.8).toVar();
     const brightness = dot(mirror, LAMPLIGHT);
     fresnel.addAssign(fresnel.oneMinus().mul(smoothstep(0.55, 2, brightness)).mul(0.32).mul(u.uGlow));
     // As the light goes, the creek shows less of its bed and more of the sky.
@@ -210,14 +227,14 @@ function surfaceNode({ flowMap, ripple, mirrorMap, boulders, boulderDir, u, scen
     const swellUv = p.mul(vec2(0.8, 2.3)).add(vec2(0, uTime.mul(-0.11)));
     const swellCrest = smoothstep(-0.5, 0.7, slopeAt(swellUv).y.mul(1.6).add(glide.y.mul(5))).toVar();
     If(u.uGlow.greaterThan(0.01), () => {
-      const jitterTap = dither().toVar();
+      const jitterTap = dither(screenCoordinate.xy.add(shuffle)).toVar();
       const reach = shallow.mul(0.3).add(1).mul(0.22).div(dist.mul(0.035).add(1)).toVar();
       const ribbon = vec3(0).toVar();
       Loop(24, ({ i }) => {
         const o = float(i).add(jitterTap).div(24).toVar();
         const lean = o.sub(0.22).toVar();
         const at = flipped.add(vec2(soft.x.mul(o.mul(0.9).add(0.35)), soft.y.mul(0.5).sub(lean.mul(reach))));
-        const sample = texture(mirrorMap, at).level(float(2)).rgb.toVar();
+        const sample = texture(seenIn.colour, at).level(float(2)).rgb.toVar();
         ribbon.addAssign(sample.mul(smoothstep(0.55, 1.35, dot(sample, LAMPLIGHT))).mul(abs(lean).oneMinus()));
       });
       ribbon.divAssign(12);
@@ -259,13 +276,18 @@ export function createWater() {
     type: THREE.HalfFloatType,
     generateMipmaps: true,
     minFilter: THREE.LinearMipmapLinearFilter,
+    depthTexture: new THREE.DepthTexture(4, 4),
   });
+  // The materials read this too, for the light the water throws upward.
+  Object.assign(creek, { flow: flow.texture, area: FLOW });
   const ripple = rippleTexture();
   const uniforms = {
     uSunColor: uniform(new THREE.Color()),
     uScatter: uniform(new THREE.Color()),
     uSheen: uniform(new THREE.Color()),
     uGlow: uniform(0),
+    uUnproject: uniform(new THREE.Matrix4()), // from the mirror's picture back into space
+    uFrame: uniform(0),
   };
 
   const geo = new THREE.PlaneGeometry(FLOW.xMax - FLOW.xMin, FLOW.zMax - FLOW.zMin, 8, 40);
@@ -276,9 +298,11 @@ export function createWater() {
   mesh.frustumCulled = false;
 
   /** Drawn after the garden, looking into its picture and its distances. */
-  function connect(sceneColour, distanceAt) {
+  function connect(sceneColour, distanceAt, averaged) {
+    smoothed = averaged;
     surface.colorNode = surfaceNode({
-      flowMap: flow.texture, ripple, mirrorMap: reflectionTarget.texture, boulders, boulderDir, u: uniforms,
+      flowMap: flow.texture, ripple, boulders, boulderDir, u: uniforms,
+      mirror: { colour: reflectionTarget.texture, depth: reflectionTarget.depthTexture },
       sceneColour, distanceAt,
     });
     surface.needsUpdate = true;
@@ -365,12 +389,14 @@ export function createWater() {
   // Planar reflection, with the near plane bent onto the water so nothing
   // below the surface leaks into the mirror (the method of three's reflector).
   const mirrorCam = new THREE.PerspectiveCamera();
+  mirrorCam.layers.enable(2); // layer 2 holds things made only to be reflected
   const turn = new THREE.Matrix4();
   const eye = new THREE.Vector3(), target = new THREE.Vector3();
   const up = new THREE.Vector3(0, 1, 0);
   const plane = new THREE.Plane();
   const clip = new THREE.Vector4();
   const q = new THREE.Vector4();
+  let smoothed = true; // false when there is no anti-aliasing to average frames
   function aimMirror(renderer, camera) {
     turn.extractRotation(camera.matrixWorld);
     eye.setFromMatrixPosition(camera.matrixWorld);
@@ -400,6 +426,8 @@ export function createWater() {
     e[10] = (renderer.coordinateSystem === THREE.WebGPUCoordinateSystem ? clip.z : clip.z + 1) - 0.0004;
     e[14] = clip.w;
     mirrorCam.projectionMatrixInverse.copy(mirrorCam.projectionMatrix).invert();
+    uniforms.uUnproject.value.copy(mirrorCam.projectionMatrixInverse);
+    uniforms.uFrame.value = smoothed ? (uniforms.uFrame.value + 1) % 32 : 0;
   }
 
   function renderReflection(renderer, scene, camera) {
