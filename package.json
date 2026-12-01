@@ -8,6 +8,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "models": "node blender/run.mjs",
+    "light": "node scripts/bake-light.mjs",
     "assets": "python -I scripts/fetch-assets.py && python -I scripts/process-assets.py"
   },
   "dependencies": {

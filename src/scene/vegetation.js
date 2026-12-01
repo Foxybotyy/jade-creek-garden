@@ -1,8 +1,9 @@
 // Japanese maples leaf by leaf, scanned ferns, moss and sorrel, sedge, clipped
 // shrubs and the enclosing wood.
 import * as THREE from 'three';
+import { positionWorld, positionGeometry, vec3, float, mix, smoothstep as fade, clamp, length } from 'three/tsl';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { patch, standard, scanned, textured } from '../core/shading.js';
+import { standard, matte, scanned, textured, noise3 } from '../core/shading.js';
 import { assets } from '../core/assets.js';
 import { rng, fbm2, noise2, smoothstep } from '../core/noise.js';
 import { leftEdge, rightEdge, terrainHeight, shoreDist, keepClear, PATH, LANTERN, BOULDERS } from '../core/layout.js';
@@ -117,7 +118,7 @@ function createMaples(group) {
   const barkMat = textured(
     assets.tex.maplebark,
     { color: new THREE.Color().setRGB(1.35, 1.28, 1.12), normalScale: new THREE.Vector2(1.4, 1.4) },
-    { moss: 0.42, gloss: 0.4, sway: { amp: 0.004, weight: 'clamp(position.y * 0.4, 0.0, 1.0)' } },
+    { moss: 0.42, gloss: 0.4, sway: { amp: 0.004, weight: (p) => clamp(p.y.mul(0.4), 0, 1) } },
   );
   const wood = [];
   const leaves = [[], [], [], []];
@@ -204,7 +205,7 @@ function createMaples(group) {
     { map: color, normalMap: normal, alphaTest: 0.45, side: THREE.DoubleSide, alphaToCoverage: true, roughness: 0.56, metalness: 0, envMapIntensity: 0.8 },
     { sway: { amp: 0.028, flutter: 0.0042 }, translucency: 1.15, coverage: true, gloss: 0.55 },
   );
-  leaves.forEach((items, i) => group.add(patches(mapleLeafGeometry(i), leafMat, items, 6, { cast: true })));
+  leaves.forEach((items, i) => group.add(patches(mapleLeafGeometry(i), leafMat, items, 9, { cast: true })));
 }
 
 // ---------------------------------------------------------------- scanned ferns
@@ -214,7 +215,7 @@ function createFerns(group) {
   const mat = scanned(
     model,
     { color: '#e2ffd6', alphaTest: 0.42, side: THREE.DoubleSide, alphaToCoverage: true, envMapIntensity: 0.8 },
-    { sway: { amp: 0.018, flutter: 0.0016, weight: 'clamp(length(position.xz) * 2.4, 0.0, 1.0)' }, translucency: 0.85, coverage: true, gloss: 0.4 },
+    { sway: { amp: 0.018, flutter: 0.0016, weight: (p) => clamp(length(p.xz).mul(2.4), 0, 1) }, translucency: 0.85, coverage: true, gloss: 0.4 },
   );
   const items = model.parts.map(() => []);
   const tints = ['#ffffff', '#e8f8c8', '#cfe6bc', '#f4ffd6'].map(col);
@@ -242,7 +243,7 @@ function createFerns(group) {
     if (shoreDist(x, z) > 0.7 && fbm2(x * 0.8, z * 0.8, 2) > 0.02) place(x, z, r.range(0.22, 0.5));
   }
   for (const [dx, dz, s] of [[-0.42, 0.2, 0.24], [0.14, 0.48, 0.18], [0.42, -0.4, 0.28], [-0.2, -0.52, 0.2]]) place(LANTERN.x + dx + 0.06, LANTERN.z + dz, s);
-  items.forEach((list, i) => list.length && group.add(patches(model.parts[i].geo, mat, list, 10)));
+  items.forEach((list, i) => list.length && group.add(patches(model.parts[i].geo, mat, list, 16)));
 }
 
 // ----------------------------------------------------------- moss, leaf by leaf
@@ -286,11 +287,7 @@ function createMoss(underlay) {
   const moundMat = stoneMaterial(
     {
       scale: 4.2, tint: [4.6, 5.2, 3.4], saturation: 0.1, contrast: 1.15, normal: 1.7, rough: 1.2, gloss: 0.05,
-      color: /* glsl */ `
-        {
-          float c = noise3(vWPos * 13.0);
-          diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.5, 1.3, 0.7), smoothstep(0.45, 0.8, c));
-        }`,
+      color: (c) => c.assign(mix(c, c.mul(vec3(1.5, 1.3, 0.7)), fade(0.45, 0.8, noise3(positionWorld.mul(13))))),
     },
     { envMapIntensity: 0.9 },
   );
@@ -339,8 +336,8 @@ function createMoss(underlay) {
       cushion(b.x + Math.cos(a) * d * b.rx, b.z + Math.sin(a) * d * b.rz, r.range(0.3, 0.6), b.cy + b.ry * k * 1.01 - 0.008, false);
     }
   }
-  sprigItems.forEach((list, i) => underlay.add(within(11, patches(clumps[i], mat, list, 3))));
-  moundItems.forEach((list, i) => underlay.add(patches(rockGeometry(3, 820 + i, 0.42, 0.12), moundMat, list, 8)));
+  sprigItems.forEach((list, i) => underlay.add(within(11, patches(clumps[i], mat, list, 4.5))));
+  moundItems.forEach((list, i) => underlay.add(patches(rockGeometry(3, 820 + i, 0.42, 0.12), moundMat, list, 14)));
 }
 
 // Scanned wood sorrel carpeting the damp spots.
@@ -350,7 +347,7 @@ function createSorrel(underlay) {
   const mat = scanned(
     model,
     { color: new THREE.Color().setRGB(1.35, 1.5, 1.2), alphaTest: 0.42, side: THREE.DoubleSide, alphaToCoverage: true, envMapIntensity: 1 },
-    { sway: { amp: 0.004, flutter: 0.001, weight: 'clamp(position.y * 14.0, 0.0, 1.0)' }, translucency: 1, coverage: true, upright: true, gloss: 0.25 },
+    { sway: { amp: 0.004, flutter: 0.001, weight: (p) => clamp(p.y.mul(14), 0, 1) }, translucency: 1, coverage: true, upright: true, gloss: 0.25 },
   );
   const clumps = [0, 1].map((n) => {
     const q = rng(860 + n);
@@ -375,7 +372,7 @@ function createSorrel(underlay) {
     for (let k = 0; k < 3; k++) place(x + r.range(-0.2, 0.2), z + r.range(-0.2, 0.2), r.range(0.8, 1.35));
   }
   for (const [x, z] of PATH) for (let i = 0; i < 3; i++) place(x + r.range(-0.7, 0.7), z + r.range(-0.4, 0.4), r.range(0.7, 1.1));
-  items.forEach((list, i) => underlay.add(within(13, patches(clumps[i], mat, list, 4))));
+  items.forEach((list, i) => underlay.add(within(13, patches(clumps[i], mat, list, 7))));
 }
 
 function createSedge(underlay) {
@@ -396,8 +393,11 @@ function createSedge(underlay) {
   }
   const mat = standard(
     { color: '#ffffff', side: THREE.DoubleSide, roughness: 0.55, metalness: 0 },
-    { sway: { amp: 0.026, flutter: 0.002, weight: 'clamp(position.y * 1.4, 0.0, 1.0)' }, translucency: 0.7, gloss: 0.3,
-      color: 'diffuseColor.rgb *= (0.5 + 0.75 * smoothstep(0.0, 0.2, vWPos.y - 0.05)) * (0.8 + 0.4 * noise3(vWPos * vec3(260.0, 14.0, 260.0)));' },
+    {
+      sway: { amp: 0.026, flutter: 0.002, weight: (p) => clamp(p.y.mul(1.4), 0, 1) }, translucency: 0.7, gloss: 0.3,
+      color: (c) => c.mulAssign(fade(0, 0.2, positionWorld.y.sub(0.05)).mul(0.75).add(0.5)
+        .mul(noise3(positionWorld.mul(vec3(260, 14, 260))).mul(0.4).add(0.8))),
+    },
   );
   const tones = ['#4d7a1c', '#679026', '#385f18'].map(col);
   const list = [];
@@ -409,7 +409,7 @@ function createSedge(underlay) {
       list.push({ x, z, y: terrainHeight(x, z) - 0.02, s: r.range(0.14, 0.36), ry: r() * 6.3, color: r.pick(tones) });
     }
   }
-  underlay.add(within(20, patches(mergeGeometries(blades), mat, list, 8)));
+  underlay.add(within(20, patches(mergeGeometries(blades), mat, list, 14)));
 }
 
 function createFoliageMass(group) {
@@ -418,11 +418,11 @@ function createFoliageMass(group) {
   const make = (items, set, opts) => {
     const params = { map: set.color, normalMap: set.normal, alphaTest: 0.42, side: THREE.DoubleSide, alphaToCoverage: true };
     const material = opts.cheap
-      ? patch(new THREE.MeshLambertMaterial(params), { sway: { amp: opts.amp, flutter: opts.flutter }, translucency: opts.translucency, coverage: true })
+      ? matte(params, { sway: { amp: opts.amp, flutter: opts.flutter }, translucency: opts.translucency, coverage: true })
       : standard({ ...params, roughness: 0.75, metalness: 0, envMapIntensity: 0.75 }, { sway: { amp: opts.amp, flutter: opts.flutter }, translucency: opts.translucency, coverage: true, gloss: 0.3 });
     for (let cell = 0; cell < 4; cell++) {
       const list = items.filter((_, i) => i % 4 === cell);
-      group.add(patches(sprayCard(cell), material, list, 12, { receive: opts.receive }));
+      group.add(patches(sprayCard(cell), material, list, 26, { receive: opts.receive }));
     }
   };
 
@@ -523,16 +523,14 @@ function createFoliageMass(group) {
     assets.tex.cedarbark,
     { color: '#ffffff', normalScale: new THREE.Vector2(1.5, 1.5) },
     {
-      vertexPars: 'varying float vFoot;',
-      vertex: 'vFoot = position.y;',
-      fragmentPars: 'varying float vFoot;',
-      color: /* glsl */ `
-        {
-          float n = noise3(vWPos * 5.0) * 0.65 + noise3(vWPos * 19.0) * 0.35;
-          float cover = smoothstep(0.55, 0.78, n + (0.2 - vFoot) * 1.1);
-          vec3 green = mix(vec3(0.03, 0.07, 0.006), vec3(0.14, 0.22, 0.02), noise3(vWPos * 60.0));
-          diffuseColor.rgb = mix(diffuseColor.rgb * (1.35 + 0.5 * noise3(vWPos * 1.7)), green, cover);
-        }`,
+      color: (c) => {
+        const wp = positionWorld;
+        const n = noise3(wp.mul(5)).mul(0.65).add(noise3(wp.mul(19)).mul(0.35));
+        // Moss thins out with height up the trunk (0 at the foot, 1 at the top).
+        const cover = fade(0.55, 0.78, n.add(float(0.2).sub(positionGeometry.y).mul(1.1)));
+        const green = mix(vec3(0.03, 0.07, 0.006), vec3(0.14, 0.22, 0.02), noise3(wp.mul(60)));
+        c.assign(mix(c.mul(noise3(wp.mul(1.7)).mul(0.5).add(1.35)), green, cover));
+      },
     },
   );
   // A trunk that spreads into roots at the ground.

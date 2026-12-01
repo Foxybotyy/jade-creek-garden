@@ -1,7 +1,12 @@
 // The creek surface: refraction with jade absorption, a mirrored reflection that
 // stretches and breaks over the shallows, and a current that parts round rocks.
 import * as THREE from 'three';
-import { shared, MAX_FLOATERS } from '../core/shading.js';
+import {
+  Fn, If, Loop, uniform, uniformArray, texture, attribute, vec2, vec3, vec4, float, mix, smoothstep, step, abs,
+  pow, clamp, normalize, length, dot, max, min, sin, exp, sqrt, fract, log2, sign, cameraPosition, cameraViewMatrix,
+  positionWorld, positionView, positionGeometry, screenUV, screenCoordinate, screenSize,
+} from 'three/tsl';
+import { shared, dappleMap, rippleAt, ramp, dither } from '../core/tsl.js';
 import { rippleTexture } from '../core/textures.js';
 import { BOULDERS, flowAt, terrainHeight } from '../core/layout.js';
 import { rng } from '../core/noise.js';
@@ -39,271 +44,245 @@ function bakeFlow() {
     out.depth = at(3);
     return out;
   };
-  return { texture, sample };
+  return { texture, sample, area: FLOW };
 }
-
-const DEPTH_GLSL = /* glsl */ `
-uniform sampler2D tDepth;
-uniform vec2 uRes;
-uniform float uNear, uFar;
-float viewDistance(vec2 uv) {
-  float d = texture2D(tDepth, uv).x;
-  return uNear * uFar / (uFar - d * (uFar - uNear));
-}
-`;
 
 const BOULDER_COUNT = BOULDERS.length;
+const RIPPLE_SLOPE = 0.55; // how steeply the simulated rings tilt the surface
+const LAMPLIGHT = vec3(0.5, 0.4, 0.1);
 
-const waterVertex = /* glsl */ `
-uniform mat4 uTextureMatrix;
-varying vec3 vWPos;
-varying vec4 vRefl;
-varying float vViewZ;
-void main() {
-  vec4 wp = modelMatrix * vec4(position, 1.0);
-  vWPos = wp.xyz;
-  vRefl = uTextureMatrix * wp;
-  vec4 mv = viewMatrix * wp;
-  vViewZ = -mv.z;
-  gl_Position = projectionMatrix * mv;
-}
-`;
+/** The colour of the water surface. */
+function surfaceNode({ flowMap, ripple, mirrorMap, boulders, boulderDir, u, sceneColour, distanceAt }) {
+  const { uTime, uWind, uSunDir, uDapple } = shared;
+  const slopeAt = (at) => texture(ripple, at).rg.mul(2).sub(1);
 
-const waterFragment = /* glsl */ `
-uniform sampler2D tScene, tRefl, uRipple, uFlow, uDappleTex, tOcclusion;
-uniform float uTime, uWind, uDapple, uGlow, uOcclusion;
-uniform vec3 uSunDir, uSunColor, uScatter, uSheen;
-uniform vec4 uBoulders[${BOULDER_COUNT}];
-uniform vec2 uBoulderDir[${BOULDER_COUNT}];
-uniform vec4 uFloaters[${MAX_FLOATERS}];
-uniform vec4 uFlowRect;
-varying vec3 vWPos;
-varying vec4 vRefl;
-varying float vViewZ;
-${DEPTH_GLSL}
+  return Fn(() => {
+    const screen = screenUV;
+    const wp = positionWorld;
+    const viewZ = positionView.z.negate().toVar();
+    const toEye = cameraPosition.sub(wp).toVar();
+    const dist = length(toEye).toVar();
+    const V = toEye.div(dist).toVar();
+    const rayScale = dist.div(max(viewZ, 0.001)).toVar();
+    const bed = distanceAt(screen).toVar();
+    const straight = bed.sub(viewZ).mul(rayScale).toVar();
 
-vec2 slopeAt(vec2 uv) { return texture2D(uRipple, uv).rg * 2.0 - 1.0; }
+    const p = wp.xz.toVar();
+    const rect = vec4(FLOW.xMin, FLOW.zMin, FLOW.xMax - FLOW.xMin, FLOW.zMax - FLOW.zMin);
+    const f = texture(flowMap, p.sub(rect.xy).div(rect.zw)).toVar();
+    const flow = f.rg, turb = f.b, depth = f.a;
+    const shallow = smoothstep(0.06, 0.2, depth).oneMinus().toVar();
 
-void main() {
-  vec2 screen = gl_FragCoord.xy / uRes;
-  vec3 toEye = cameraPosition - vWPos;
-  float dist = length(toEye);
-  vec3 V = toEye / dist;
-  float rayScale = dist / max(vViewZ, 0.001);
-  float straight = (viewDistance(screen) - vViewZ) * rayScale;
-  if (straight <= 0.0) discard;
+    // Two overlapping phases carry the ripples along the current without smearing.
+    const PERIOD = 1.7;
+    const ph0 = fract(uTime.div(PERIOD)), ph1 = fract(uTime.div(PERIOD).add(0.5));
+    const w0 = abs(ph0.mul(2).oneMinus()).oneMinus().toVar();
+    const w1 = w0.oneMinus().toVar();
+    const keep = sqrt(w0.mul(w0).add(w1.mul(w1))).reciprocal().toVar();
+    const slope = vec2(0).toVar(), calm = vec2(0).toVar();
+    const foamNoise = float(0).toVar();
+    [[ph0, w0, 0], [ph1, w1, 1]].forEach(([ph, weight, k]) => {
+      const w = weight.mul(keep);
+      const q = p.sub(flow.mul(ph.sub(0.5)).mul(PERIOD * 1.15)).add(vec2(0.37, 0.61).mul(k)).toVar();
+      const swell = slopeAt(q.mul(0.37)).toVar();
+      const mid = slopeAt(q.mul(vec2(1.05, 0.9)).add(vec2(float(0.13), uTime.mul(-0.016)))).toVar();
+      const fine = slopeAt(q.mul(2.9).add(vec2(uTime.mul(-0.021), 0.29))).toVar();
+      slope.addAssign(swell.mul(0.016)
+        .add(mid.mul(turb.mul(0.075).add(shallow.mul(0.045)).add(0.018)))
+        .add(fine.mul(turb.mul(0.032).add(shallow.mul(0.026)).add(0.006))).mul(w));
+      calm.addAssign(swell.mul(0.014)
+        .add(mid.mul(turb.mul(0.035).add(shallow.mul(0.022)).add(0.015)))
+        .add(fine.mul(shallow.mul(0.004).add(0.002))).mul(w));
+      foamNoise.addAssign(weight.mul(texture(ripple, q.mul(4.3)).r).mul(texture(ripple, q.mul(1.9).add(0.4)).g));
+    });
+    slope.addAssign(slopeAt(p.mul(1.9).add(vec2(uTime.mul(0.045), uTime.mul(0.027)))).mul(uWind.mul(0.006)));
+    const jitter = slopeAt(p.mul(1.3)).x.toVar();
 
-  vec2 p = vWPos.xz;
-  vec4 f = texture2D(uFlow, (p - uFlowRect.xy) / uFlowRect.zw);
-  vec2 flow = f.rg;
-  float turb = f.b, depth = f.a;
-  float shallow = 1.0 - smoothstep(0.06, 0.2, depth);
+    const rim = float(0).toVar(), foam = float(0).toVar(), threads = float(0).toVar();
+    Loop(BOULDER_COUNT, ({ i }) => {
+      const b = boulders.element(i).toVar();
+      const rel = p.sub(b.xy).toVar();
+      const d = length(rel).toVar();
+      If(d.lessThanEqual(b.z.add(1.5)), () => {
+        const dir = boulderDir.element(i).toVar();
+        const side = vec2(dir.y.negate(), dir.x).toVar();
+        const along = dot(rel, dir).toVar(), across = dot(rel, side).toVar();
+        const radial = rel.div(max(d, 0.001));
+        const edge = d.sub(b.z).sub(jitter.mul(0.012)).toVar();
+        // Water heaps against the upstream face in tight standing crests.
+        const upstream = ramp(0.45, -0.85, along.div(max(d, 0.001))).toVar();
+        const bow = sin(edge.mul(84).sub(uTime.mul(7.5)).add(jitter.mul(3)))
+          .mul(exp(max(edge, 0).mul(-13))).mul(upstream.add(0.25));
+        slope.addAssign(radial.mul(bow).mul(0.115).mul(b.w).mul(smoothstep(-0.03, 0, edge)));
+        // Two shear lines trail away where the split current meets itself again.
+        If(along.greaterThan(0), () => {
+          const offset = abs(across).sub(b.z.mul(0.92).add(along.mul(0.2))).add(jitter.mul(0.035)).toVar();
+          const line = exp(offset.mul(offset).mul(-240)).mul(exp(along.mul(-1.6)))
+            .mul(smoothstep(0, b.z, along)).mul(b.w).toVar();
+          const wave = sin(offset.mul(64).add(along.mul(23)).sub(uTime.mul(6.5)));
+          slope.addAssign(side.mul(sign(across)).mul(wave).mul(line).mul(0.31));
+          foam.addAssign(line.mul(0.55));
+          // Pale threads of foam slide down each side of the split.
+          const thread = exp(offset.mul(offset).mul(-1100)).mul(exp(along.mul(-1.25)))
+            .mul(smoothstep(0, b.z.mul(0.7), along)).mul(b.w);
+          const beads = sin(along.mul(31).sub(uTime.mul(5.5)).add(jitter.mul(7)).add(sign(across).mul(2)));
+          threads.addAssign(thread.mul(smoothstep(-0.15, 0.9, beads)));
+          foam.addAssign(exp(across.mul(across).div(b.z.mul(b.z).mul(0.5)).negate()).mul(exp(along.mul(-3)))
+            .mul(smoothstep(b.z.mul(0.7), b.z.mul(1.6), along)).mul(b.w).mul(0.3));
+        });
+        const gap = edge.div(0.012).toVar();
+        const contact = exp(gap.mul(gap).negate()).mul(b.w).toVar();
+        rim.addAssign(contact.mul(upstream.add(0.35)));
+        foam.addAssign(contact.mul(upstream).mul(0.5));
+      });
+    });
 
-  // Two overlapping phases carry the ripples along the current without smearing.
-  const float PERIOD = 1.7;
-  float ph0 = fract(uTime / PERIOD), ph1 = fract(uTime / PERIOD + 0.5);
-  float w0 = 1.0 - abs(1.0 - 2.0 * ph0), w1 = 1.0 - w0;
-  float keep = inversesqrt(w0 * w0 + w1 * w1);
-  vec2 slope = vec2(0.0), calm = vec2(0.0);
-  float foamNoise = 0.0;
-  for (int k = 0; k < 2; k++) {
-    float ph = k == 0 ? ph0 : ph1;
-    float w = (k == 0 ? w0 : w1) * keep;
-    vec2 q = p - flow * (ph - 0.5) * PERIOD * 1.15 + float(k) * vec2(0.37, 0.61);
-    vec2 swell = slopeAt(q * 0.37);
-    vec2 mid = slopeAt(q * vec2(1.05, 0.9) + vec2(0.13, -uTime * 0.016));
-    vec2 fine = slopeAt(q * 2.9 + vec2(-uTime * 0.021, 0.29));
-    slope += w * (swell * 0.016
-      + mid * (0.018 + turb * 0.075 + shallow * 0.045)
-      + fine * (0.006 + turb * 0.032 + shallow * 0.026));
-    calm += w * (swell * 0.014 + mid * (0.015 + turb * 0.035 + shallow * 0.022) + fine * (0.002 + shallow * 0.004));
-    foamNoise += (k == 0 ? w0 : w1) * texture2D(uRipple, q * 4.3).r * texture2D(uRipple, q * 1.9 + 0.4).g;
-  }
-  slope += slopeAt(p * 1.9 + vec2(uTime * 0.045, uTime * 0.027)) * 0.006 * uWind;
-  float jitter = slopeAt(p * 1.3).x;
+    // Rings from falling and floating leaves, simulated in ripples.js.
+    const rings = rippleAt(p).xy.mul(RIPPLE_SLOPE).toVar();
+    slope.addAssign(rings);
+    calm.addAssign(rings.mul(0.8));
 
-  float rim = 0.0, foam = 0.0, threads = 0.0;
-  for (int i = 0; i < ${BOULDER_COUNT}; i++) {
-    vec4 b = uBoulders[i];
-    vec2 rel = p - b.xy;
-    float d = length(rel);
-    if (d > b.z + 1.5) continue;
-    vec2 dir = uBoulderDir[i];
-    vec2 side = vec2(-dir.y, dir.x);
-    float along = dot(rel, dir), across = dot(rel, side);
-    vec2 radial = rel / max(d, 0.001);
-    float edge = d - b.z - jitter * 0.012;
-    // Water heaps against the upstream face in tight standing crests.
-    float upstream = smoothstep(0.45, -0.85, along / max(d, 0.001));
-    float bow = sin(edge * 84.0 - uTime * 7.5 + jitter * 3.0) * exp(-max(edge, 0.0) * 13.0) * (0.25 + upstream);
-    slope += radial * bow * 0.115 * b.w * smoothstep(-0.03, 0.0, edge);
-    // Two shear lines trail away where the split current meets itself again.
-    if (along > 0.0) {
-      float offset = abs(across) - (b.z * 0.92 + along * 0.2) + jitter * 0.035;
-      float line = exp(-offset * offset * 240.0) * exp(-along * 1.6) * smoothstep(0.0, b.z, along) * b.w;
-      slope += side * sign(across) * sin(offset * 64.0 + along * 23.0 - uTime * 6.5) * line * 0.31;
-      foam += line * 0.55;
-      // Pale threads of foam slide down each side of the split.
-      float thread = exp(-offset * offset * 1100.0) * exp(-along * 1.25) * smoothstep(0.0, b.z * 0.7, along) * b.w;
-      threads += thread * smoothstep(-0.15, 0.9, sin(along * 31.0 - uTime * 5.5 + jitter * 7.0 + sign(across) * 2.0));
-      foam += exp(-across * across / (b.z * b.z * 0.5)) * exp(-along * 3.0) * smoothstep(b.z * 0.7, b.z * 1.6, along) * b.w * 0.3;
+    const tilt = (g) => normalize(vec3(g.x.negate(), 1, g.y.negate()));
+    // A change of normal, as seen on screen (x right, y down).
+    const onScreen = (n) => {
+      const v = cameraViewMatrix.mul(vec4(n.sub(vec3(0, 1, 0)), 0));
+      return vec2(v.x, v.y.negate());
+    };
+    const n = tilt(slope).toVar();
+    const bend = onScreen(n).toVar();
+    // At dusk the mirror follows the calmer surface plus a share of the sharp ripples.
+    const glide = mix(slope, calm.add(slope.sub(calm).mul(0.15)), max(u.uGlow, 0.5)).toVar();
+    const soft = onScreen(tilt(glide)).toVar();
+
+    // Looking down into the water.
+    const offset = bend.mul(0.085).mul(clamp(straight.mul(3.5), 0, 1)).div(dist.mul(0.22).add(1));
+    const uvR = screen.add(offset).toVar();
+    const hit = distanceAt(uvR).toVar();
+    // Never pull colour from something standing in front of the water.
+    If(hit.lessThan(viewZ), () => {
+      uvR.assign(screen);
+      hit.assign(bed);
+    });
+    const path = min(max(hit.sub(viewZ), 0).mul(rayScale), 2.4).toVar();
+    const seen = sceneColour.sample(uvR).rgb;
+    const transmit = exp(vec3(0.82, 0.18, 0.36).mul(path.add(max(depth, 0).mul(0.8))).negate());
+    const murk = exp(path.mul(-0.82).sub(max(depth, 0).mul(0.9)).sub(0.05)).oneMinus();
+    const under = seen.mul(transmit).add(u.uScatter.mul(murk)).toVar();
+
+    // The mirrored garden, pulled into vertical streaks by the ripples.
+    const flipped = vec2(screen.x.oneMinus(), screen.y);
+    const sway = vec2(soft.x.mul(0.55), soft.y.mul(0.85)).div(dist.mul(0.07).add(1));
+    const uvM = flipped.add(sway).toVar();
+    const stretch = length(glide).mul(0.075).add(shallow.mul(0.006)).add(0.0035).mul(u.uGlow.mul(0.8).add(0.65)).toVar();
+    const mirror = vec3(0).toVar(), peak = vec3(0).toVar();
+    let total = 0;
+    const jig = dither(screenCoordinate.yx).sub(0.5).toVar();
+    const soften = clamp(log2(max(stretch.mul(screenSize.y).mul(0.24), 1)), 0, 2.6).toVar();
+    for (let i = -4; i <= 4; i++) {
+      const o = float(i).add(jig.mul(0.8)).div(4).toVar();
+      const sample = texture(mirrorMap, uvM.add(vec2(0, o.mul(stretch).mul(1.8)))).level(soften).rgb.toVar();
+      const w = abs(o).mul(-0.82).add(1).toVar();
+      mirror.addAssign(sample.mul(w));
+      peak.assign(max(peak, sample.mul(w)));
+      total = w.add(total);
     }
-    float contact = exp(-pow(edge / 0.012, 2.0)) * b.w;
-    rim += contact * (0.35 + upstream);
-    foam += contact * upstream * 0.5;
-  }
+    mirror.divAssign(total);
+    mirror.addAssign(max(peak.sub(0.75), 0).mul(0.2).mul(u.uGlow));
 
-  for (int i = 0; i < ${MAX_FLOATERS}; i++) {
-    vec4 leaf = uFloaters[i];
-    if (leaf.w <= 0.0) continue;
-    vec2 rel = p - leaf.xy;
-    float d = length(rel);
-    if (d > 0.55) continue;
-    float ring = sin(d * 135.0 - uTime * 7.0) * exp(-d * 11.0) * smoothstep(leaf.z * 0.7, leaf.z * 1.35, d);
-    slope += rel / max(d, 0.001) * ring * 0.055 * leaf.w;
-  }
+    const cosine = max(dot(n, V), 0);
+    const fresnel = clamp(pow(cosine.oneMinus(), 4.6).mul(1.25).add(0.03), u.uGlow.mul(0.12).add(0.075), 0.72).toVar();
+    const brightness = dot(mirror, LAMPLIGHT);
+    fresnel.addAssign(fresnel.oneMinus().mul(smoothstep(0.55, 2, brightness)).mul(0.32).mul(u.uGlow));
+    // As the light goes, the creek shows less of its bed and more of the sky.
+    const color = mix(under.mul(u.uGlow.mul(-0.3).add(1)), mirror, fresnel).toVar();
 
-  vec3 n = normalize(vec3(-slope.x, 1.0, -slope.y));
-  vec3 bend = (viewMatrix * vec4(n - vec3(0.0, 1.0, 0.0), 0.0)).xyz;
-  // At dusk the mirror follows the calmer surface plus a share of the sharp ripples.
-  vec2 glide = mix(slope, calm + (slope - calm) * 0.15, max(uGlow, 0.5));
-  vec3 soft = (viewMatrix * vec4(normalize(vec3(-glide.x, 1.0, -glide.y)) - vec3(0.0, 1.0, 0.0), 0.0)).xyz;
+    const crest = smoothstep(-0.3, 0.8, slope.y.mul(15).add(slope.x.mul(5))).toVar();
+    color.addAssign(u.uSheen.mul(crest).mul(crest).mul(shallow.mul(0.8).add(0.6)));
 
-  // Looking down into the water.
-  vec2 offset = bend.xy * 0.085 * clamp(straight * 3.5, 0.0, 1.0) / (1.0 + dist * 0.22);
-  vec2 uvR = screen + offset;
-  float behind = viewDistance(uvR) - vViewZ;
-  if (behind < 0.0) { uvR = screen; behind = viewDistance(uvR) - vViewZ; }
-  float path = min(max(behind, 0.0) * rayScale, 2.4);
-  vec3 seen = texture2D(tScene, uvR).rgb * mix(1.0, texture2D(tOcclusion, uvR).r, uOcclusion);
-  vec3 transmit = exp(-vec3(0.82, 0.18, 0.36) * (path + max(depth, 0.0) * 0.8));
-  vec3 under = seen * transmit + uScatter * (1.0 - exp(-path * 0.82 - max(depth, 0.0) * 0.9 - 0.05));
+    // Each ring leans one face to the bright sky and the other to the dark
+    // trees, which is what makes it show from above.
+    const lean = dot(rings, vec2(0.3, -0.95)).toVar();
+    color.mulAssign(clamp(lean.mul(3.2).add(1), 0.76, 1.3));
+    color.addAssign(u.uSheen.mul(smoothstep(0.012, 0.09, lean)).mul(5));
 
-  // The mirrored garden, pulled into vertical streaks by the ripples.
-  vec2 uvM = vRefl.xy / vRefl.w + vec2(soft.x * 0.55, soft.y * 0.85) / (1.0 + dist * 0.07);
-  float stretch = (0.0035 + length(glide) * 0.075 + shallow * 0.006) * (0.65 + uGlow * 0.8);
-  vec3 mirror = vec3(0.0), peak = vec3(0.0);
-  float total = 0.0;
-  float jig = fract(52.9829189 * fract(dot(gl_FragCoord.yx, vec2(0.06711056, 0.00583715)))) - 0.5;
-  float soften = clamp(log2(max(stretch * uRes.y * 0.24, 1.0)), 0.0, 2.6);
-  for (int i = -4; i <= 4; i++) {
-    float o = (float(i) + jig * 0.8) / 4.0;
-    vec3 s = textureLod(tRefl, uvM + vec2(0.0, o * stretch * 1.8), soften).rgb;
-    float w = 1.0 - abs(o) * 0.82;
-    mirror += s * w;
-    total += w;
-    peak = max(peak, s * w);
-  }
-  mirror /= total;
-  mirror += max(peak - 0.75, 0.0) * 0.2 * uGlow;
-
-  float cosine = max(dot(n, V), 0.0);
-  float fresnel = clamp(0.03 + 1.25 * pow(1.0 - cosine, 4.6), 0.075 + uGlow * 0.12, 0.72);
-  float brightness = dot(mirror, vec3(0.5, 0.4, 0.1));
-  fresnel += (1.0 - fresnel) * smoothstep(0.55, 2.0, brightness) * 0.32 * uGlow;
-  // As the light goes, the creek shows less of its bed and more of the sky.
-  vec3 color = mix(under * (1.0 - uGlow * 0.3), mirror, fresnel);
-
-  float crest = smoothstep(-0.3, 0.8, slope.y * 15.0 + slope.x * 5.0);
-  color += uSheen * crest * crest * (0.6 + 0.8 * shallow);
-
-  // Lamplight draws long ribbons down the current, broken apart by the crests.
-  if (uGlow > 0.01) {
-    float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    float reach = 0.22 * (1.0 + shallow * 0.3) / (1.0 + dist * 0.035);
+    // Lamplight draws long ribbons down the current, broken apart by the crests.
     // Broad swells bend the ribbons; the shallows chop them into pieces.
-    float swellCrest = smoothstep(-0.5, 0.7, slopeAt(p * vec2(0.8, 2.3) + vec2(0.0, -uTime * 0.11)).y * 1.6 + glide.y * 5.0);
-    vec3 ribbon = vec3(0.0);
-    for (int i = 0; i < 24; i++) {
-      float o = (float(i) + dither) / 24.0;
-      float lean = o - 0.22;
-      vec2 at = vRefl.xy / vRefl.w + vec2(soft.x * (0.35 + o * 0.9), soft.y * 0.5 + lean * reach);
-      vec3 s = textureLod(tRefl, at, 2.0).rgb;
-      ribbon += s * smoothstep(0.55, 1.35, dot(s, vec3(0.5, 0.4, 0.1))) * (1.0 - abs(lean));
-    }
-    ribbon /= 12.0;
-    ribbon *= mix(0.6 + swellCrest * 0.75, swellCrest * swellCrest * 1.9, shallow * 0.75);
-    color += ribbon * uGlow * 0.62;
-  }
+    const swellUv = p.mul(vec2(0.8, 2.3)).add(vec2(0, uTime.mul(-0.11)));
+    const swellCrest = smoothstep(-0.5, 0.7, slopeAt(swellUv).y.mul(1.6).add(glide.y.mul(5))).toVar();
+    If(u.uGlow.greaterThan(0.01), () => {
+      const jitterTap = dither().toVar();
+      const reach = shallow.mul(0.3).add(1).mul(0.22).div(dist.mul(0.035).add(1)).toVar();
+      const ribbon = vec3(0).toVar();
+      Loop(24, ({ i }) => {
+        const o = float(i).add(jitterTap).div(24).toVar();
+        const lean = o.sub(0.22).toVar();
+        const at = flipped.add(vec2(soft.x.mul(o.mul(0.9).add(0.35)), soft.y.mul(0.5).sub(lean.mul(reach))));
+        const sample = texture(mirrorMap, at).level(float(2)).rgb.toVar();
+        ribbon.addAssign(sample.mul(smoothstep(0.55, 1.35, dot(sample, LAMPLIGHT))).mul(abs(lean).oneMinus()));
+      });
+      ribbon.divAssign(12);
+      ribbon.mulAssign(mix(swellCrest.mul(0.75).add(0.6), swellCrest.mul(swellCrest).mul(1.9), shallow.mul(0.75)));
+      color.addAssign(ribbon.mul(u.uGlow).mul(0.62));
+    });
 
-  // Sun sparkle, broken up by the canopy overhead.
-  vec2 canopy = p + uSunDir.xz / max(uSunDir.y, 0.28) * 3.2;
-  float patchLight = texture2D(uDappleTex, canopy * 0.115).r * 0.72 + texture2D(uDappleTex, canopy * 0.29 + vec2(0.31, 0.67)).g * 0.5;
-  patchLight = mix(1.0, smoothstep(0.1, 0.7, patchLight) * 1.4 + 0.06, uDapple);
-  vec3 H = normalize(V + uSunDir);
-  float nh = max(dot(n, H), 0.0);
-  color += uSunColor * (pow(nh, 1400.0) * 5.0 + pow(nh, 260.0) * 0.12) * patchLight * (1.0 - uGlow * 0.85);
+    // Sun sparkle, broken up by the canopy overhead.
+    const canopy = p.add(uSunDir.xz.div(max(uSunDir.y, 0.28)).mul(3.2));
+    const leaves = texture(dappleMap, canopy.mul(0.115)).r.mul(0.72)
+      .add(texture(dappleMap, canopy.mul(0.29).add(vec2(0.31, 0.67))).g.mul(0.5));
+    const patchLight = mix(float(1), smoothstep(0.1, 0.7, leaves).mul(1.4).add(0.06), uDapple).toVar();
+    const H = normalize(V.add(uSunDir));
+    const nh = max(dot(n, H), 0).toVar();
+    color.addAssign(u.uSunColor.mul(pow(nh, 1400).mul(5).add(pow(nh, 260).mul(0.12)))
+      .mul(patchLight).mul(u.uGlow.mul(-0.85).add(1)));
 
-  vec3 foamLight = uSunColor * 0.07 * patchLight + uScatter * 1.6 + mirror * 0.15;
-  float flecks = smoothstep(0.22, 0.42, foamNoise);
-  color = mix(color, foamLight * 2.1, clamp(foam * flecks * 1.15, 0.0, 0.68));
-  color += foamLight * min(rim, 1.0) * 1.5;
-  vec3 froth = foamLight * 3.2 + uSunColor * 0.1 + uScatter * 0.6;
-  color = mix(color, froth, clamp(threads * (0.65 + flecks * 0.8), 0.0, 0.78));
+    const foamLight = u.uSunColor.mul(0.07).mul(patchLight).add(u.uScatter.mul(1.6)).add(mirror.mul(0.15)).toVar();
+    const flecks = smoothstep(0.22, 0.42, foamNoise).toVar();
+    color.assign(mix(color, foamLight.mul(2.1), clamp(foam.mul(flecks).mul(1.15), 0, 0.68)));
+    color.addAssign(foamLight.mul(min(rim, 1)).mul(1.5));
+    const froth = foamLight.mul(3.2).add(u.uSunColor.mul(0.1)).add(u.uScatter.mul(0.6));
+    color.assign(mix(color, froth, clamp(threads.mul(flecks.mul(0.8).add(0.65)), 0, 0.78)));
 
-  gl_FragColor = vec4(color, smoothstep(0.0, 0.014, straight));
+    return vec4(color, smoothstep(0, 0.014, straight));
+  })();
 }
-`;
 
 export function createWater() {
   const flow = bakeFlow();
-  const boulderData = BOULDERS.map((b) => new THREE.Vector4(b.x, b.z, b.radius, b.top > 0 ? 1 : 0.4));
-  const boulderDir = BOULDERS.map((b) => {
+  const boulders = uniformArray(BOULDERS.map((b) => new THREE.Vector4(b.x, b.z, b.radius, b.top > 0 ? 1 : 0.4)), 'vec4');
+  const boulderDir = uniformArray(BOULDERS.map((b) => {
     // Direction of the current as it arrives, measured clear of the rock.
     const f = flow.sample(b.x, b.z - b.radius - 0.35);
     return new THREE.Vector2(f.x, f.z).normalize();
-  });
+  }), 'vec2');
 
-  const reflectionTarget = new THREE.WebGLRenderTarget(4, 4, {
+  const reflectionTarget = new THREE.RenderTarget(4, 4, {
     type: THREE.HalfFloatType,
     generateMipmaps: true,
     minFilter: THREE.LinearMipmapLinearFilter,
   });
-  const textureMatrix = new THREE.Matrix4();
-
+  const ripple = rippleTexture();
   const uniforms = {
-    tScene: { value: null },
-    tDepth: { value: null },
-    tRefl: { value: reflectionTarget.texture },
-    tOcclusion: { value: null },
-    uOcclusion: { value: 0 },
-    uRes: { value: new THREE.Vector2(1, 1) },
-    uNear: { value: 0.02 },
-    uFar: { value: 200 },
-    uRipple: { value: rippleTexture() },
-    uFlow: { value: flow.texture },
-    uFlowRect: { value: new THREE.Vector4(FLOW.xMin, FLOW.zMin, FLOW.xMax - FLOW.xMin, FLOW.zMax - FLOW.zMin) },
-    uBoulders: { value: boulderData },
-    uBoulderDir: { value: boulderDir },
-    uTextureMatrix: { value: textureMatrix },
-    uSunColor: { value: new THREE.Color() },
-    uScatter: { value: new THREE.Color() },
-    uSheen: { value: new THREE.Color() },
-    uGlow: { value: 0 },
-    uTime: shared.uTime,
-    uWind: shared.uWind,
-    uDapple: shared.uDapple,
-    uSunDir: shared.uSunDir,
-    uDappleTex: shared.uDappleTex,
-    uFloaters: shared.uFloaters,
+    uSunColor: uniform(new THREE.Color()),
+    uScatter: uniform(new THREE.Color()),
+    uSheen: uniform(new THREE.Color()),
+    uGlow: uniform(0),
   };
 
   const geo = new THREE.PlaneGeometry(FLOW.xMax - FLOW.xMin, FLOW.zMax - FLOW.zMin, 8, 40);
   geo.rotateX(-Math.PI / 2);
   geo.translate((FLOW.xMin + FLOW.xMax) / 2, 0, (FLOW.zMin + FLOW.zMax) / 2);
-  const mesh = new THREE.Mesh(
-    geo,
-    new THREE.ShaderMaterial({
-      uniforms,
-      vertexShader: waterVertex,
-      fragmentShader: waterFragment,
-      transparent: true,
-      depthTest: false,
-      depthWrite: false,
-    }),
-  );
+  const surface = new THREE.MeshBasicNodeMaterial({ transparent: true, depthTest: false, depthWrite: false, fog: false });
+  const mesh = new THREE.Mesh(geo, surface);
   mesh.frustumCulled = false;
-  mesh.renderOrder = 0;
+
+  /** Drawn after the garden, looking into its picture and its distances. */
+  function connect(sceneColour, distanceAt) {
+    surface.colorNode = surfaceNode({
+      flowMap: flow.texture, ripple, mirrorMap: reflectionTarget.texture, boulders, boulderDir, u: uniforms,
+      sceneColour, distanceAt,
+    });
+    surface.needsUpdate = true;
+  }
 
   // Bubbles and specks riding the surface make the split in the current legible.
   const r = rng(77);
@@ -311,36 +290,24 @@ export function createWater() {
   const fleckGeo = new THREE.CircleGeometry(1, 7);
   fleckGeo.rotateX(-Math.PI / 2);
   const fleckAlpha = new THREE.InstancedBufferAttribute(new Float32Array(FLECKS), 1);
+  fleckAlpha.setUsage(THREE.DynamicDrawUsage);
   fleckGeo.setAttribute('aAlpha', fleckAlpha);
-  const fleckMat = new THREE.ShaderMaterial({
-    uniforms: { tDepth: uniforms.tDepth, uRes: uniforms.uRes, uNear: uniforms.uNear, uFar: uniforms.uFar, uColor: { value: new THREE.Color(1, 1, 1) } },
-    vertexShader: /* glsl */ `
-      attribute float aAlpha;
-      varying float vAlpha; varying float vViewZ; varying vec2 vLocal;
-      void main() {
-        vAlpha = aAlpha; vLocal = position.xz;
-        vec4 mv = viewMatrix * modelMatrix * instanceMatrix * vec4(position, 1.0);
-        vViewZ = -mv.z;
-        gl_Position = projectionMatrix * mv;
-      }`,
-    fragmentShader: /* glsl */ `
-      uniform vec3 uColor;
-      varying float vAlpha; varying float vViewZ; varying vec2 vLocal;
-      ${DEPTH_GLSL}
-      void main() {
-        if (viewDistance(gl_FragCoord.xy / uRes) < vViewZ) discard;
-        float d = length(vLocal);
-        float shape = smoothstep(1.0, 0.45, d) * (0.45 + 0.55 * smoothstep(0.2, 0.8, d));
-        gl_FragColor = vec4(uColor, shape * vAlpha * smoothstep(0.35, 1.3, vViewZ));
-      }`,
-    transparent: true,
-    depthTest: false,
-    depthWrite: false,
-  });
+  const fleckColor = uniform(new THREE.Color(1, 1, 1));
+  const fleckMat = new THREE.MeshBasicNodeMaterial({ transparent: true, depthTest: false, depthWrite: false, fog: false });
   const flecks = new THREE.InstancedMesh(fleckGeo, fleckMat, FLECKS);
+  flecks.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
   flecks.frustumCulled = false;
-  flecks.renderOrder = 1;
 
+  /** Flecks are drawn after the garden, hidden wherever it stands in front. */
+  function hideBehind(sceneDistance) {
+    const viewZ = positionView.z.negate();
+    const d = length(positionGeometry.xz);
+    const shape = ramp(1, 0.45, d).mul(smoothstep(0.2, 0.8, d).mul(0.55).add(0.45));
+    fleckMat.colorNode = vec4(fleckColor, 1);
+    fleckMat.opacityNode = shape.mul(attribute('aAlpha', 'float')).mul(smoothstep(0.35, 1.3, viewZ))
+      .mul(step(viewZ, sceneDistance));
+    fleckMat.needsUpdate = true;
+  }
   const specks = [];
   const nearRocks = BOULDERS.filter((b) => b.top > 0 && b.z > -11 && b.z < 5);
   const spawn = (s, anywhere) => {
@@ -396,42 +363,60 @@ export function createWater() {
   }
 
   // Planar reflection, with the near plane bent onto the water so nothing
-  // below the surface leaks into the mirror.
+  // below the surface leaks into the mirror (the method of three's reflector).
   const mirrorCam = new THREE.PerspectiveCamera();
-  const look = new THREE.Vector3();
+  const turn = new THREE.Matrix4();
+  const eye = new THREE.Vector3(), target = new THREE.Vector3();
+  const up = new THREE.Vector3(0, 1, 0);
   const plane = new THREE.Plane();
   const clip = new THREE.Vector4();
   const q = new THREE.Vector4();
-  function renderReflection(renderer, scene, camera) {
-    camera.getWorldDirection(look);
-    mirrorCam.position.set(camera.position.x, -camera.position.y, camera.position.z);
-    mirrorCam.up.set(0, 1, 0).applyQuaternion(camera.quaternion);
+  function aimMirror(renderer, camera) {
+    turn.extractRotation(camera.matrixWorld);
+    eye.setFromMatrixPosition(camera.matrixWorld);
+    target.set(0, 0, -1).applyMatrix4(turn).add(eye);
+    target.y *= -1;
+    mirrorCam.coordinateSystem = camera.coordinateSystem;
+    mirrorCam.position.set(eye.x, -eye.y, eye.z);
+    mirrorCam.up.set(0, 1, 0).applyMatrix4(turn);
     mirrorCam.up.y *= -1;
-    mirrorCam.lookAt(mirrorCam.position.x + look.x, mirrorCam.position.y - look.y, mirrorCam.position.z + look.z);
+    mirrorCam.lookAt(target);
     mirrorCam.near = camera.near;
     mirrorCam.far = camera.far;
     mirrorCam.updateMatrixWorld();
     mirrorCam.projectionMatrix.copy(camera.projectionMatrix);
+    const e = mirrorCam.projectionMatrix.elements;
+    // The mirrored picture is flipped left to right, and so is any view offset.
+    e[8] *= -1;
+    e[12] *= -1;
 
-    textureMatrix.set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 0.5, 0, 0, 0, 1);
-    textureMatrix.multiply(mirrorCam.projectionMatrix).multiply(mirrorCam.matrixWorldInverse);
-
-    plane.setFromNormalAndCoplanarPoint(THREE.Object3D.DEFAULT_UP, new THREE.Vector3(0, 0, 0));
+    plane.setFromNormalAndCoplanarPoint(up, target.set(0, 0, 0));
     plane.applyMatrix4(mirrorCam.matrixWorldInverse);
     clip.set(plane.normal.x, plane.normal.y, plane.normal.z, plane.constant);
-    const e = mirrorCam.projectionMatrix.elements;
     q.set((Math.sign(clip.x) + e[8]) / e[0], (Math.sign(clip.y) + e[9]) / e[5], -1, (1 + e[10]) / e[14]);
-    clip.multiplyScalar(2 / clip.dot(q));
+    clip.multiplyScalar(1 / clip.dot(q));
     e[2] = clip.x;
     e[6] = clip.y;
-    e[10] = clip.z + 1 - 0.0008;
+    e[10] = (renderer.coordinateSystem === THREE.WebGPUCoordinateSystem ? clip.z : clip.z + 1) - 0.0004;
     e[14] = clip.w;
     mirrorCam.projectionMatrixInverse.copy(mirrorCam.projectionMatrix).invert();
+  }
 
+  function renderReflection(renderer, scene, camera) {
+    aimMirror(renderer, camera);
     renderer.setRenderTarget(reflectionTarget);
-    renderer.clear();
     renderer.render(scene, mirrorCam);
   }
 
-  return { mesh, flecks, uniforms, update, renderReflection, reflectionTarget, flow, fleckColor: fleckMat.uniforms.uColor.value };
+  async function compileReflection(renderer, scene, camera) {
+    aimMirror(renderer, camera);
+    renderer.setRenderTarget(reflectionTarget);
+    await renderer.compileAsync(scene, mirrorCam);
+    renderer.setRenderTarget(null);
+  }
+
+  return {
+    mesh, flecks, uniforms, ripple, update, connect, renderReflection, compileReflection, reflectionTarget, flow, hideBehind,
+    fleckColor: fleckColor.value,
+  };
 }

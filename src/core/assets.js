@@ -3,13 +3,14 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { loadBuilt } from '../scene/built.js';
+import { loadProbes } from './probes.js';
 
 const ROOT = './assets/';
 const TILING = ['gravel', 'rocks', 'litter', 'lichen', 'maplebark', 'cedarbark', 'planks', 'darkplanks', 'rooftile', 'plaster', 'tatami'];
 const LEAVES = ['maple', 'spray', 'shrub'];
 const MODELS = ['rock_moss_set_01', 'rock_moss_set_02', 'fern_02', 'moss_01', 'shrub_sorrel_01'];
 
-export const assets = { tex: {}, leaves: {}, models: {}, built: {}, hdr: null };
+export const assets = { tex: {}, leaves: {}, models: {}, built: {}, hdr: null, bounce: false };
 
 async function texture(path, { color = false, flip = true, repeat = true } = {}) {
   const response = await fetch(ROOT + path);
@@ -60,18 +61,34 @@ async function environment() {
   const px = g.getImageData(0, 0, w, bitmap.height).data;
   const data = new Uint16Array(w * h * 4);
   const one = THREE.DataUtils.toHalfFloat(1);
-  for (let i = 0, e = w * h * 4; i < w * h * 4; i += 4, e += 4) {
-    const scale = px[e] ? Math.pow(2, px[e] - 136) : 0;
-    for (let c = 0; c < 3; c++) data[i + c] = THREE.DataUtils.toHalfFloat(Math.min(65000, px[i + c] * scale));
-    data[i + 3] = one;
+  // Rows are stored bottom-up, so the sky ends at the top of the texture.
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const from = (y * w + x) * 4, e = from + w * h * 4, to = ((h - 1 - y) * w + x) * 4;
+      const scale = px[e] ? Math.pow(2, px[e] - 136) : 0;
+      for (let c = 0; c < 3; c++) data[to + c] = THREE.DataUtils.toHalfFloat(Math.min(65000, px[from + c] * scale));
+      data[to + 3] = one;
+    }
   }
   const t = new THREE.DataTexture(data, w, h, THREE.RGBAFormat, THREE.HalfFloatType);
   t.colorSpace = THREE.LinearSRGBColorSpace;
   t.mapping = THREE.EquirectangularReflectionMapping;
   t.minFilter = t.magFilter = THREE.LinearFilter;
-  t.flipY = true;
   t.needsUpdate = true;
   return t;
+}
+
+// The measured bounced light. The garden still opens without it, only flatter.
+async function probes() {
+  try {
+    const response = await fetch(`${ROOT}gi/probes.json`);
+    if (!response.ok) throw new Error('not found');
+    loadProbes(await response.json());
+    return true;
+  } catch (error) {
+    console.warn(`No bounced light (${error.message})`);
+    return false;
+  }
 }
 
 async function model(name) {
@@ -124,6 +141,7 @@ export async function loadAssets(onProgress) {
   for (const name of MODELS) track(model(name).then((m) => (assets.models[name] = m)));
   track(environment().then((t) => (assets.hdr = t)));
   for (const name of ['teahouse', 'bridge']) track(loadBuilt(name).then((m) => (assets.built[name] = m)));
+  track(probes().then((found) => (assets.bounce = found)));
   await Promise.all(jobs);
   return assets;
 }

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import './style.css';
-import { shared, initShared } from './core/shading.js';
+import { pmremTexture } from 'three/tsl';
+import { shared, environment } from './core/tsl.js';
 import { loadAssets } from './core/assets.js';
 import { noise2, clamp } from './core/noise.js';
 import { createTerrain } from './scene/terrain.js';
@@ -11,9 +12,10 @@ import { createTeahouse } from './scene/teahouse.js';
 import { createLantern } from './scene/lantern.js';
 import { createVegetation } from './scene/vegetation.js';
 import { createLeaves } from './scene/leaf.js';
+import { createRipples } from './scene/ripples.js';
 import { createSky, createFireflies } from './scene/sky.js';
 import { createPipeline } from './render/pipeline.js';
-import { createAtmosphere } from './atmosphere.js';
+import { createAtmosphere, createSun } from './atmosphere.js';
 import { createCameraRig, TOUR_LENGTH } from './camera.js';
 import { createAudio } from './audio.js';
 
@@ -25,10 +27,13 @@ const params = new URLSearchParams(location.search);
 const breathe = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 async function start() {
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+  // WebGPU where the browser has it; the same code falls back to WebGL 2.
+  const renderer = new THREE.WebGPURenderer({
+    canvas, antialias: false, powerPreference: 'high-performance', forceWebGL: params.has('webgl'),
+  });
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFShadowMap;
-  renderer.shadowMap.autoUpdate = false;
+  await renderer.init();
 
   const assets = await loadAssets((done) => {
     $('loading').textContent = `Gathering the garden… ${Math.round(done * 100)}%`;
@@ -37,20 +42,21 @@ async function start() {
   await breathe();
 
   const scene = new THREE.Scene();
-  const fxScene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(52, 1, 0.02, 120);
   camera.layers.enable(1);
+  // The mirror copies the camera's projection before the first frame is drawn.
+  camera.coordinateSystem = renderer.coordinateSystem;
 
   // The photographed forest lights the garden, turned so its sun matches ours.
   const FOREST_TURN = -1.9;
-  const pmrem = new THREE.PMREMGenerator(renderer);
-  scene.environment = pmrem.fromEquirectangular(assets.hdr).texture;
+  environment.map = assets.hdr;
+  scene.environmentNode = pmremTexture(assets.hdr).mul(shared.uEnvTint);
   scene.environmentRotation.set(0, FOREST_TURN, 0);
-  pmrem.dispose();
 
-  initShared();
+  // A little of the open-sky light stays in, so deep shade never turns to mud.
+  shared.uBounce.value = assets.bounce && !params.has('nobounce') ? 0.85 : 0;
+  const sun = createSun();
   const water = createWater();
-  const pipeline = createPipeline(renderer, water.uniforms.uRipple.value);
   await breathe();
 
   // Layer 1 holds low or submerged things that never show in the reflection.
@@ -64,8 +70,6 @@ async function start() {
   scene.add(stones.group);
   below(stones.underwater);
   await breathe();
-  fxScene.add(water.mesh, water.flecks);
-  await breathe();
   scene.add(createBridge());
   const teahouse = createTeahouse();
   const lantern = createLantern();
@@ -75,13 +79,13 @@ async function start() {
   scene.add(vegetation.group);
   below(vegetation.underlay);
   await breathe();
-  const leaves = createLeaves(water.flow);
+  const ripples = createRipples(water.flow, { enabled: !params.has('noripples') });
+  const leaves = createLeaves(water.flow, ripples.splash);
   scene.add(leaves.group);
   const sky = createSky(assets.hdr);
   sky.uniforms.uRotation.value = FOREST_TURN;
   scene.add(sky.mesh);
-  const fireflies = createFireflies(water.uniforms);
-  fxScene.add(fireflies.points);
+  const fireflies = createFireflies();
 
   // Fine ground detail that is only worth drawing near the viewer.
   const detail = [];
@@ -93,7 +97,8 @@ async function start() {
     }
   }
 
-  const atmosphere = createAtmosphere({ scene, renderer, sky, water, pipeline, teahouse, lantern, fireflies });
+  const pipeline = createPipeline(renderer, { scene, camera, sun, water, ripples, fireflies, params });
+  const atmosphere = createAtmosphere({ scene, sun, sky, water, pipeline, teahouse, lantern, fireflies });
   const audio = createAudio();
 
   // ---- Interface ----
@@ -241,6 +246,7 @@ async function start() {
 
   let time = 0, previous = performance.now();
   function step(dt) {
+    shared.uTimePrev.value = shared.uTime.value;
     time += dt;
     shared.uTime.value = time;
     // Slow breaths of wind with the odd stronger gust.
@@ -249,14 +255,16 @@ async function start() {
     todShown += (tod - todShown) * (1 - Math.exp(-dt * 5));
     if (Math.abs(todShown - tod) < 0.0005) todShown = tod;
     atmosphere.apply(todShown);
+    sky.uniforms.uPrevEye.value.copy(camera.position);
     rig.update(dt);
     camera.updateMatrixWorld();
     cullDetail();
-    leaves.update(dt, time);
+    leaves.update(dt, time, camera);
+    ripples.update(dt, camera);
     water.update(dt);
     audio.update(camera, wind, todShown, time);
   }
-  const draw = () => pipeline.render(scene, fxScene, camera, water);
+  const draw = () => pipeline.render();
 
   function frame(now) {
     const dt = Math.max(0, Math.min(0.05, (now - previous) / 1000));
@@ -268,10 +276,11 @@ async function start() {
 
   setTime(tod);
   step(0.016);
-  await renderer.compileAsync(scene, camera);
-  await renderer.compileAsync(fxScene, camera);
-  renderer.shadowMap.needsUpdate = true;
+  await pipeline.precompile();
+  sun.shadow.needsUpdate = true;
   draw();
+  // The first picture waits for its shaders; lift the veil only once it is done.
+  await renderer.backend.device?.queue.onSubmittedWorkDone();
   $('loading').hidden = true;
   veil.classList.add('clear');
   welcome.hidden = false;
@@ -279,11 +288,22 @@ async function start() {
 
   if (params.has('debug')) {
     // Hooks for inspecting particular moments without waiting for them.
+    // The anti-aliasing builds up over several frames, so draw a run of them.
+    const settle = async (count = 32) => {
+      for (let i = 0; i < count; i++) {
+        await new Promise(requestAnimationFrame);
+        draw();
+      }
+    };
     window.__garden = {
-      renderer, scene, camera, rig, leaves, audio, setTime, TOUR_LENGTH, pipeline,
+      renderer, scene, camera, rig, leaves, ripples, audio, setTime, TOUR_LENGTH, pipeline,
+      // Only in the development server, for `npm run light`.
+      bakeLight: import.meta.env.DEV
+        ? async () => (await import('./tools/bake.js')).bakeLight({ renderer, scene, atmosphere, sky })
+        : undefined,
       advance(seconds, fps = 30) {
         for (let i = 0; i < Math.round(seconds * fps); i++) step(1 / fps);
-        draw();
+        return settle();
       },
       view(name, t = tod) {
         welcome.hidden = true;
@@ -291,7 +311,7 @@ async function start() {
         setTime(t);
         todShown = tod;
         rig.enter(name);
-        this.advance(0.5);
+        return this.advance(0.5);
       },
       tour(seconds, t = tod) {
         welcome.hidden = true;
@@ -302,39 +322,42 @@ async function start() {
         rig.startTour();
         for (let i = 0; i < 21; i++) step(1 / 30);
         leaves.begin();
-        this.advance(Math.max(0, seconds - 0.7));
+        return this.advance(Math.max(0, seconds - 0.7));
       },
-      peek(from, to, fov = 52) {
+      async peek(from, to, fov = 52) {
+        const usual = camera.fov;
         camera.position.fromArray(from);
         camera.lookAt(...to);
         camera.fov = fov;
         camera.updateProjectionMatrix();
         camera.updateMatrixWorld();
         cullDetail();
-        draw();
-        resize();
+        await settle();
+        camera.fov = usual;
+        camera.updateProjectionMatrix();
       },
       stats() {
         renderer.info.autoReset = false;
         renderer.info.reset();
         draw();
-        const { calls, triangles } = renderer.info.render;
+        const { drawCalls: calls, triangles } = renderer.info.render;
         renderer.info.autoReset = true;
-        return { calls, triangles, size: pipeline.size.toArray() };
+        const backend = renderer.backend.isWebGPUBackend ? 'WebGPU' : 'WebGL 2';
+        return { calls, triangles, size: pipeline.size.toArray(), backend };
       },
     };
   }
 
-  canvas.addEventListener('webglcontextlost', (e) => {
-    e.preventDefault();
+  renderer.onDeviceLost = (info) => {
+    console.warn('Graphics device lost', info);
     $('loading').textContent = 'The graphics context was lost. Reload the page to return to the garden.';
     $('loading').hidden = false;
-  });
+  };
 }
 
 start().catch((error) => {
   console.error(error);
   $('loading').textContent = String(error?.message).startsWith('Missing asset')
     ? 'Some garden files did not load. Run the page through its server (npm run dev) rather than opening the file directly.'
-    : 'The garden could not be drawn. This page needs a browser with WebGL 2 enabled.';
+    : 'The garden could not be drawn. This page needs a browser with WebGPU or WebGL 2 enabled.';
 });

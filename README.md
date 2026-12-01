@@ -19,12 +19,29 @@ veranda, and move the slider from dappled afternoon to blue dusk.
 ## Open it on your own computer
 
 On Windows, double-click `open-garden.cmd`. It starts a small local server and opens the garden in
-your browser. Keep its window open while you visit. It needs Node.js and a browser with WebGL 2. On
-other systems, run `npm install` and then `npm run dev`.
+your browser. Keep its window open while you visit. It needs Node.js and a browser with WebGPU or
+WebGL 2. On other systems, run `npm install` and then `npm run dev`.
 
 The scanned textures and models are separate files, so the realistic version cannot be opened by
 double-clicking an HTML file. `jade-creek.html` is the earlier, lighter version (everything drawn in
 code), which does open that way.
+
+## Graphics
+
+The garden is drawn with three.js's WebGPU renderer. Browsers without WebGPU get the same picture
+through WebGL 2 automatically, with a longer wait while it loads.
+
+On top of the garden it adds ambient occlusion (the soft shadows where things touch), shafts of
+sunlight between the leaves, temporal anti-aliasing, bloom, and bounced light: green light under the
+maples, warm light off the ground and the lamplit screens spilling onto the veranda.
+
+The ripples are simulated: leaves drop from the maples every few seconds, and each splash, nodding
+leaf and turn of the first maple leaf sends rings across the water that drift with the current,
+bounce off the boulders and gather the light on the gravel below. Only the stretch of creek around
+what you are looking at is simulated.
+
+To compare, add any of these to the address: `?webgl` (use WebGL 2), `?noao`, `?noshafts`, `?notaa`,
+`?nobounce`, `?noripples`.
 
 ## Controls
 
@@ -69,6 +86,20 @@ This runs Blender in the background and also saves `blender/jade-garden.blend` f
 `BLENDER` environment variable if Blender is installed somewhere unusual. The web materials that
 weather these models are in `src/scene/weathered.js`.
 
+### Bounced light
+
+The bounced light is measured ahead of time at 3,120 points around the garden, for each of the four
+times of day the slider is built from, and stored in `public/assets/gi/probes.json`. After moving or
+recolouring anything, or changing the light in `src/atmosphere.js`, measure it again (needs Chrome or
+Edge with WebGPU; takes a few minutes at most):
+
+```powershell
+npm run light
+```
+
+Set the `CHROME` environment variable if the browser is somewhere unusual. Where the points stand is
+set in `src/core/probes.js`.
+
 ### Assets
 
 `public/assets/` holds the web-ready files. To rebuild them from scratch (downloads about 145 MB into
@@ -83,16 +114,21 @@ npm run assets
 | Path | Contents |
 | --- | --- |
 | `src/core/layout.js` | Creek outline, depth, boulders, current, bridge, tea house and path positions |
-| `src/core/shading.js` | Dappled light, caustics, scanned stone, wet stone, moss, wind, leaf glow |
+| `src/core/tsl.js` | Shared shader values, noise, dappled sunlight, caustics, floating-leaf shadows |
+| `src/core/shading.js` | Materials: scanned stone, wet stone, moss, weathering, wind, leaf glow |
+| `src/core/probes.js` | Bounced light: where it is measured and how surfaces read it |
+| `src/tools/bake.js` | The measuring itself, run by `npm run light` |
 | `src/core/assets.js` | Loading of textures, models, leaves and the forest panorama |
 | `src/scene/water.js` | Water surface, reflections, current around rocks, drifting bubbles |
-| `src/scene/` | Stones, ground, bridge, tea house, lantern, plants, maple leaf, sky and fireflies |
+| `src/scene/ripples.js` | The simulated rings on the water |
+| `src/scene/leaf.js` | The maple leaf, its companions and the falling leaves |
+| `src/scene/` | Stones, ground, bridge, tea house, lantern, plants, sky and fireflies |
 | `blender/` | Tea house, roof and bridge models, vertex baking and export |
-| `src/render/pipeline.js` | Caustics, contact shadows, bloom and colour grade |
+| `src/render/pipeline.js` | Caustics, reflection, ambient occlusion, sun shafts, anti-aliasing, bloom, colour grade |
 | `src/atmosphere.js` | Time-of-day keyframes |
 | `src/camera.js` | Opening glide and viewpoints |
 | `src/audio.js` | Synthesised water, leaves and cicadas |
-| `scripts/` | Asset download and processing, rock mesh lightening, publishing step |
+| `scripts/` | Asset download and processing, rock mesh lightening, light measurement, publishing step |
 
 ## Where the scans come from
 

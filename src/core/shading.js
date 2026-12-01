@@ -1,394 +1,345 @@
-// Shared uniforms and a material patcher that adds the garden's common effects:
-// dappled canopy light, caustics, scanned stone, wet bands, moss, wind and
-// leaf translucency.
+// The garden's materials: ordinary node materials plus the effects they share —
+// scanned stone, wet bands, moss, weathering, wind and leaf translucency.
+// (Dappled light and caustics arrive through the sun itself, see tsl.js.)
 import * as THREE from 'three';
-import { dappleTexture } from './textures.js';
+import {
+  Fn, texture, uv, uniform, property, attribute, vec2, vec3, vec4, float, mix, smoothstep, step, abs, pow, clamp,
+  normalize, dot, max, min, sin, cos, fract, log2, dFdx, dFdy, positionWorld, positionLocal, positionGeometry,
+  positionPrevious, normalWorld, normalWorldGeometry, cameraViewMatrix, cameraPosition, transformNormalByViewMatrix,
+  faceDirection, materialColor, materialRoughness, materialMetalness, materialEmissive, materialNormal, diffuseColor,
+  instanceColor, pmremTexture, materialEnvRotation, materialEnvIntensity, PI,
+} from 'three/tsl';
+import { shared, environment, noise3, sunMask, ramp } from './tsl.js';
+import { probeLight } from './probes.js';
 
-export const MAX_FLOATERS = 6;
+export { shared, environment, noise3, sunMask, ramp };
 
-export const shared = {
-  uTime: { value: 0 },
-  uWind: { value: 0.4 },
-  uSunDir: { value: new THREE.Vector3(-0.5, 0.75, 0.35).normalize() },
-  uSunLight: { value: new THREE.Color(1, 0.95, 0.85) },
-  uEnvTint: { value: new THREE.Color(1, 1, 1) },
-  uDapple: { value: 1 },
-  uCaustic: { value: 1 },
-  uDappleTex: { value: null },
-  uCausticTex: { value: null },
-  // x, z, radius, strength of leaves floating on the surface (they cast shadows).
-  uFloaters: { value: Array.from({ length: MAX_FLOATERS }, () => new THREE.Vector4(0, 100, 0, 0)) },
-};
+const LUMA = vec3(0.2126, 0.7152, 0.0722);
 
-export function initShared() {
-  shared.uDappleTex.value = dappleTexture();
+// The measured bounced light, and how much of it replaces the open-sky light.
+function bounced(share = 1) {
+  const probe = probeLight(positionWorld, normalWorld);
+  // Below the surface it counts for less, so the creek bed stays clear to see.
+  const dry = mix(float(0.4), float(1), smoothstep(-0.06, 0.08, positionWorld.y));
+  return {
+    light: probe.light.mul(shared.uBounceGain).toVar(),
+    weight: shared.uBounce.mul(probe.reach).mul(share).mul(dry).toVar(),
+  };
 }
 
-export const NOISE_GLSL = /* glsl */ `
-float hash13(vec3 p) {
-  p = fract(p * 0.3183099 + vec3(0.71, 0.113, 0.419));
-  p *= 17.0;
-  return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
-}
-float noise3(vec3 x) {
-  vec3 i = floor(x), f = fract(x);
-  f = f * f * (3.0 - 2.0 * f);
-  return mix(mix(mix(hash13(i), hash13(i + vec3(1,0,0)), f.x),
-                 mix(hash13(i + vec3(0,1,0)), hash13(i + vec3(1,1,0)), f.x), f.y),
-             mix(mix(hash13(i + vec3(0,0,1)), hash13(i + vec3(1,0,1)), f.x),
-                 mix(hash13(i + vec3(0,1,1)), hash13(i + vec3(1,1,1)), f.x), f.y), f.z);
-}
-`;
+// Swaps in the bounced light, then applies the extra shading a material asks for.
+class GardenLighting extends THREE.PhysicalLightingModel {
+  constructor(material) {
+    super();
+    this.material = material;
+  }
 
-const SUNMASK_GLSL = /* glsl */ `
-uniform float uTime, uWind, uDapple, uCaustic;
-uniform vec3 uSunDir;
-uniform sampler2D uDappleTex, uCausticTex;
-uniform vec4 uFloaters[${MAX_FLOATERS}];
-
-// Light focused by the ripples, from two drifting copies of the caustic tile.
-float causticAt(vec2 q) {
-  float a = texture2D(uCausticTex, q * 0.78 + vec2(0.012, 0.046) * uTime).r;
-  float b = texture2D(uCausticTex, q * 1.31 + vec2(-0.019, 0.071) * uTime + 0.37).r;
-  return min(a, b) * 0.75 + (a + b) * 0.25;
-}
-
-vec3 sunMaskAt(vec3 wp) {
-  vec2 slope = uSunDir.xz / max(uSunDir.y, 0.28);
-  vec2 p = wp.xz + slope * (3.2 - wp.y);
-  vec2 sway = vec2(sin(uTime * 0.71 + p.y * 0.9), cos(uTime * 0.53 + p.x * 0.8)) * (0.004 + 0.012 * uWind);
-  float a = texture2D(uDappleTex, p * 0.115 + sway * 0.6).r;
-  float b = texture2D(uDappleTex, p * 0.29 - sway + vec2(0.31, 0.67)).g;
-  float light = smoothstep(0.08, 0.72, a * 0.72 + b * 0.5);
-  vec3 m = vec3(mix(1.0, 0.25 + light * 1.35, uDapple));
-
-  if (wp.y < 0.0) {
-    float depth = -wp.y;
-    vec2 q = wp.xz + vec2(sin(wp.z * 3.1 + uTime * 0.9), cos(wp.x * 2.7 + uTime * 0.7)) * 0.025;
-    float spread = 0.0014 + depth * 0.004;
-    vec3 c = vec3(causticAt(q + vec2(spread, 0.0)), causticAt(q), causticAt(q - vec2(spread, 0.0)));
-    float fade = smoothstep(0.0, 0.035, depth) * uCaustic;
-    // Light gathers into the web even where the canopy leaves only a soft patch.
-    m = mix(m, max(m, vec3(0.72)), fade * 0.6);
-    m *= mix(vec3(1.0), vec3(0.45) + c * 2.4, fade);
-
-    // Shadows of floating leaves, cast down onto the gravel.
-    vec2 surf = wp.xz + uSunDir.xz / max(uSunDir.y, 0.35) * depth;
-    for (int i = 0; i < ${MAX_FLOATERS}; i++) {
-      vec4 f = uFloaters[i];
-      float d = distance(surf, f.xy);
-      if (d < f.z * 1.4) {
-        vec2 r = surf - f.xy;
-        float lobes = 0.8 + 0.2 * cos(atan(r.y, r.x) * 7.0);
-        m *= 1.0 - f.w * (1.0 - smoothstep(f.z * lobes * 0.62, f.z * lobes * 1.1, d));
-      }
+  indirect(builder) {
+    const { gardenAoNode: ao, gardenShadeNode: shade, gardenGlossNode: gloss, gardenBounceNode: share } = this.material;
+    const { radiance, iblIrradiance, reflectedLight: light } = builder.context;
+    const { light: arriving, weight } = bounced(share ?? 1);
+    // Where less light arrives, less of the open sky shows in the reflections.
+    const dimming = clamp(dot(arriving, LUMA).div(max(dot(iblIrradiance, LUMA), 0.0001)), 0.3, 1.15);
+    radiance.mulAssign(mix(float(1), dimming, weight));
+    iblIrradiance.assign(mix(iblIrradiance, arriving, weight));
+    super.indirect(builder);
+    if (ao) {
+      light.indirectDiffuse.mulAssign(ao);
+      light.indirectSpecular.mulAssign(ao);
+    }
+    if (shade) {
+      light.directDiffuse.mulAssign(mix(float(1), shade, 0.22));
+      light.directSpecular.mulAssign(shade);
+    }
+    if (gloss) {
+      light.directSpecular.mulAssign(gloss);
+      light.indirectSpecular.mulAssign(gloss);
     }
   }
-  return m;
 }
-`;
 
+class GardenMaterial extends THREE.MeshStandardNodeMaterial {
+  constructor(params) {
+    super(params);
+    this.gardenAoNode = null;
+    this.gardenShadeNode = null;
+    this.gardenGlossNode = null;
+    this.gardenBounceNode = null;
+  }
+
+  setupLightingModel() {
+    return new GardenLighting(this);
+  }
+}
+
+// The cheaper matte material for far foliage, still lit by the forest around it.
+class GardenMatte extends THREE.MeshLambertNodeMaterial {
+  setupMaterialLightings(builder) {
+    const list = super.setupMaterialLightings(builder);
+    const direction = materialEnvRotation.mul(vec4(normalWorld, 0)).xyz;
+    const sky = pmremTexture(environment.map, direction, float(1)).rgb;
+    const open = sky.mul(shared.uEnvTint).mul(materialEnvIntensity).mul(PI);
+    list.push(new THREE.IrradianceNode(Fn(() => {
+      const { light, weight } = bounced(this.gardenBounce);
+      return mix(open, light, weight);
+    })()));
+    return list;
+  }
+}
+
+// ---------------------------------------------------------------- wind
+function swaying({ amp = 0.02, flutter = 0, weight }) {
+  const { uTime, uTimePrev, uWind } = shared;
+  return Fn((builder) => {
+    const anchored = builder.geometry.hasAttribute('aAnchor');
+    const wp = positionLocal.toVar();
+    const anchor = anchored ? attribute('aAnchor', 'vec3') : wp;
+    const w = weight ? weight(positionGeometry) : float(1);
+    const ph = anchor.x.mul(1.3).add(anchor.z.mul(0.9)).add(anchor.y.mul(0.7));
+    // Neighbouring leaves move together as a bough, then shiver on their own.
+    const bough = anchor.x.mul(0.9).add(anchor.z.mul(0.7)).add(anchor.y.mul(0.5));
+    const gust = uWind.add(0.3);
+    const offset = (t) => {
+      const slow = vec3(
+        sin(t.mul(1.15).add(bough)).mul(0.62).add(sin(t.mul(2.4).add(bough.mul(2.1))).mul(0.38)),
+        sin(t.mul(1.6).add(bough.mul(1.7))).mul(0.45),
+        cos(t.mul(0.93).add(bough.mul(1.3))).mul(0.62),
+      ).mul(gust.mul(amp)).mul(w);
+      const quick = vec3(
+        sin(t.mul(5.1).add(ph.mul(17)).add(wp.x.mul(21))),
+        sin(t.mul(4.3).add(ph.mul(23)).add(wp.z.mul(17))),
+        cos(t.mul(4.7).add(ph.mul(13)).add(wp.y.mul(19))),
+      ).mul(uWind.add(0.2).mul(flutter)).mul(w);
+      return slow.add(quick);
+    };
+    if (builder.needsPreviousData()) positionPrevious.assign(positionPrevious.add(offset(uTimePrev)));
+    return wp.add(offset(uTime));
+  })();
+}
+
+// ---------------------------------------------------------------- surfaces
 // Scanned surfaces projected from three directions, so no mesh needs unwrapping.
-const TRIPLANAR_PARS = /* glsl */ `
-uniform sampler2D tTriColor, tTriNormal, tTriArm;
-uniform vec3 uTriTint;
-uniform float uTriScale, uTriSaturation, uTriContrast, uTriNormal, uTriRough;
-vec3 gTriNormal = vec3(0.0, 1.0, 0.0);
-float gTriRough = 1.0;
-`;
+function triplanar({ set, scale, tint = [1, 1, 1], saturation = 1, contrast = 1, normal = 1, rough = 1 }) {
+  const u = {
+    scale: uniform(scale), tint: uniform(new THREE.Color().setRGB(...tint)),
+    saturation: uniform(saturation), contrast: uniform(contrast), normal: uniform(normal), rough: uniform(rough),
+  };
+  const frame = (builder) => {
+    const wn = normalize(normalWorldGeometry).toVar();
+    const b = pow(abs(wn), vec3(5)).toVar();
+    const bw = b.div(b.x.add(b.y).add(b.z)).toVar();
+    const shift = builder.geometry.hasAttribute('aAnchor')
+      ? fract(attribute('aAnchor', 'vec3').mul(vec3(7.31, 3.17, 5.93))).toVarying()
+      : vec3(0);
+    const q = positionWorld.mul(u.scale).add(shift).toVar();
+    return { wn, bw, ux: q.zy, uy: q.xz.add(0.37), uz: q.xy.add(0.71) };
+  };
+  const blend = (map, f) => texture(map, f.ux).rgb.mul(f.bw.x)
+    .add(texture(map, f.uy).rgb.mul(f.bw.y))
+    .add(texture(map, f.uz).rgb.mul(f.bw.z));
 
-const TRIPLANAR_COLOR = /* glsl */ `
-{
-  vec3 wn = normalize(vWNormal);
-  vec3 bw = pow(abs(wn), vec3(5.0));
-  bw /= bw.x + bw.y + bw.z;
-  vec3 q = vWPos * uTriScale + vTriShift;
-  vec2 ux = q.zy, uy = q.xz + 0.37, uz = q.xy + 0.71;
-  vec3 c = texture2D(tTriColor, ux).rgb * bw.x + texture2D(tTriColor, uy).rgb * bw.y + texture2D(tTriColor, uz).rgb * bw.z;
-  c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, uTriSaturation);
-  // Water-polished stones show far less of the rough face's mottling.
-  c = mix(vec3(0.2), c, uTriContrast);
-  diffuseColor.rgb *= c * uTriTint;
-  vec3 arm = texture2D(tTriArm, ux).rgb * bw.x + texture2D(tTriArm, uy).rgb * bw.y + texture2D(tTriArm, uz).rgb * bw.z;
-  gAO = mix(1.0, arm.r, 0.85);
-
-  gTriRough = arm.g * uTriRough;
-  vec3 nx = texture2D(tTriNormal, ux).xyz * 2.0 - 1.0;
-  vec3 ny = texture2D(tTriNormal, uy).xyz * 2.0 - 1.0;
-  vec3 nz = texture2D(tTriNormal, uz).xyz * 2.0 - 1.0;
-  nx.xy *= uTriNormal; ny.xy *= uTriNormal; nz.xy *= uTriNormal;
-  vec3 tx = vec3(nx.xy + wn.zy, abs(nx.z) * wn.x);
-  vec3 ty = vec3(ny.xy + wn.xz, abs(ny.z) * wn.y);
-  vec3 tz = vec3(nz.xy + wn.xy, abs(nz.z) * wn.z);
-  gTriNormal = normalize(tx.zyx * bw.x + ty.xzy * bw.y + tz.xyz * bw.z);
+  return {
+    color(builder, c, g) {
+      const f = frame(builder);
+      const base = blend(set.color, f).toVar();
+      const toned = mix(vec3(dot(base, LUMA)), base, u.saturation);
+      // Water-polished stones show far less of the rough face's mottling.
+      c.mulAssign(mix(vec3(0.2), toned, u.contrast).mul(u.tint));
+      const arm = blend(set.arm, f).toVar();
+      g.ao.assign(mix(float(1), arm.r, 0.85));
+      g.rough.assign(arm.g.mul(u.rough));
+    },
+    normal: Fn((builder) => {
+      const f = frame(builder);
+      const { wn, bw } = f;
+      const read = (at) => {
+        const n = texture(set.normal, at).xyz.mul(2).sub(1).toVar();
+        return vec3(n.xy.mul(u.normal), n.z);
+      };
+      const nx = read(f.ux).toVar(), ny = read(f.uy).toVar(), nz = read(f.uz).toVar();
+      const tx = vec3(nx.xy.add(wn.zy), abs(nx.z).mul(wn.x));
+      const ty = vec3(ny.xy.add(wn.xz), abs(ny.z).mul(wn.y));
+      const tz = vec3(nz.xy.add(wn.xy), abs(nz.z).mul(wn.z));
+      const world = normalize(tx.zyx.mul(bw.x).add(ty.xzy.mul(bw.y)).add(tz.xyz.mul(bw.z)));
+      return transformNormalByViewMatrix(world, cameraViewMatrix).mul(faceDirection);
+    }),
+  };
 }
-`;
+
+// Moss colours are final, so undo the per-instance tint applied afterwards.
+const untinted = (builder, colour) => (builder.object.instanceColor ? colour.div(max(instanceColor, 0.05)) : colour);
 
 // Ageing for meshes that carry baked (shade, exposure, moss, tone) per vertex.
-const WEATHER_COLOR = /* glsl */ `
-{
-  float shade = vWeather.x, open = vWeather.y, growth = vWeather.z;
-  diffuseColor.rgb *= 1.0 + (vWeather.w - 0.5) * uWeather.z;
+function weathering(w) {
+  const k = { silver: 0, moss: 0, tone: 0, grime: 0, lichen: 0, ...w };
+  const silvering = uniform(k.silver), growing = uniform(k.moss), toning = uniform(k.tone);
+  const grime = uniform(k.grime), lichened = uniform(k.lichen);
+  return (builder, c, g) => {
+    const wp = positionWorld;
+    const baked = attribute('aWeather', 'vec4');
+    const shade = baked.x, open = baked.y, growth = baked.z;
+    c.mulAssign(baked.w.sub(0.5).mul(toning).add(1));
 
-  // Sun and rain bleach exposed wood to a silver grey, in streaks.
-  float streak = noise3(vWPos * vec3(11.0, 2.4, 11.0)) * 0.65 + noise3(vWPos * 37.0) * 0.35;
-  float lum = dot(diffuseColor.rgb, vec3(0.2126, 0.7152, 0.0722));
-  vec3 grey = vec3(lum * 1.65 + 0.028) * vec3(0.97, 1.0, 1.02);
-  float silver = clamp(uWeather.x * smoothstep(0.08, 0.85, open) * (0.35 + 1.25 * streak), 0.0, 0.94);
-  diffuseColor.rgb = mix(diffuseColor.rgb, grey, silver);
+    // Sun and rain bleach exposed wood to a silver grey, in streaks.
+    const streak = noise3(wp.mul(vec3(11, 2.4, 11))).mul(0.65).add(noise3(wp.mul(37)).mul(0.35));
+    const grey = vec3(dot(c, LUMA).mul(1.65).add(0.028)).mul(vec3(0.97, 1.0, 1.02));
+    const silver = clamp(silvering.mul(smoothstep(0.08, 0.85, open)).mul(streak.mul(1.25).add(0.35)), 0, 0.94);
+    c.assign(mix(c, grey, silver));
 
-  // Dirt settles into joints and washes down beneath them.
-  float run = noise3(vWPos * vec3(19.0, 1.7, 19.0));
-  float dirt = (1.0 - smoothstep(0.3, 0.95, shade)) * (0.45 + 1.1 * run) + smoothstep(0.58, 0.82, run) * 0.28;
-  diffuseColor.rgb *= 1.0 - clamp(dirt * uWeather.w * 0.75, 0.0, 0.7) * vec3(0.82, 0.9, 1.0);
+    // Dirt settles into joints and washes down beneath them.
+    const run = noise3(wp.mul(vec3(19, 1.7, 19))).toVar();
+    const dirt = smoothstep(0.3, 0.95, shade).oneMinus().mul(run.mul(1.1).add(0.45)).add(smoothstep(0.58, 0.82, run).mul(0.28));
+    c.mulAssign(vec3(1).sub(vec3(0.82, 0.9, 1.0).mul(clamp(dirt.mul(grime).mul(0.75), 0, 0.7))));
 
-  // Pale lichen blooms in rough discs.
-  float bloom = noise3(vWPos * 7.5 + 3.0) * 0.7 + noise3(vWPos * 31.0) * 0.3;
-  float lichen = uLichen * smoothstep(0.66, 0.74, bloom) * smoothstep(0.3, 0.8, open) * smoothstep(0.35, 0.65, noise3(vWPos * 105.0));
-  diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.34, 0.38, 0.27), lichen);
+    // Pale lichen blooms in rough discs.
+    const bloom = noise3(wp.mul(7.5).add(3)).mul(0.7).add(noise3(wp.mul(31)).mul(0.3));
+    const lichen = lichened.mul(smoothstep(0.66, 0.74, bloom)).mul(smoothstep(0.3, 0.8, open))
+      .mul(smoothstep(0.35, 0.65, noise3(wp.mul(105))));
+    c.assign(mix(c, vec3(0.34, 0.38, 0.27), lichen));
 
-  float clumps = noise3(vWPos * 11.0) * 0.55 + noise3(vWPos * 39.0) * 0.3 + noise3(vWPos * 120.0) * 0.15;
-  gMoss = smoothstep(0.66, 0.84, growth * uWeather.y * 0.85 + clumps * 0.75) * step(0.001, uWeather.y);
-  vec3 moss = mix(vec3(0.018, 0.04, 0.004), vec3(0.11, 0.17, 0.014), noise3(vWPos * 58.0));
-  moss = mix(moss, vec3(0.2, 0.2, 0.025), smoothstep(0.6, 0.85, noise3(vWPos * 9.0 + 21.0)) * 0.7);
-  moss *= 0.55 + 0.9 * noise3(vWPos * 210.0);
-  diffuseColor.rgb = mix(diffuseColor.rgb, moss, gMoss);
-  gAO = min(gAO, mix(1.0, shade, 0.7));
+    const clumps = noise3(wp.mul(11)).mul(0.55).add(noise3(wp.mul(39)).mul(0.3)).add(noise3(wp.mul(120)).mul(0.15));
+    g.moss.assign(smoothstep(0.66, 0.84, growth.mul(growing).mul(0.85).add(clumps.mul(0.75))).mul(step(0.001, growing)));
+    const green = mix(vec3(0.018, 0.04, 0.004), vec3(0.11, 0.17, 0.014), noise3(wp.mul(58))).toVar();
+    green.assign(mix(green, vec3(0.2, 0.2, 0.025), smoothstep(0.6, 0.85, noise3(wp.mul(9).add(21))).mul(0.7)));
+    green.mulAssign(noise3(wp.mul(210)).mul(0.9).add(0.55));
+    c.assign(mix(c, untinted(builder, green), g.moss));
+    g.ao.assign(min(g.ao, mix(float(1), shade, 0.7)));
+  };
 }
-`;
 
-const LIGHTS_CHUNK = THREE.ShaderChunk.lights_fragment_begin.replace(
-  'getDirectionalLightInfo( directionalLight, directLight );',
-  'getDirectionalLightInfo( directionalLight, directLight );\n\t\tdirectLight.color *= gSunMask;',
-);
+function mossed(amount) {
+  const level = uniform(amount);
+  return (builder, c, g) => {
+    const wp = positionWorld;
+    const n = noise3(wp.mul(6.5)).mul(0.62).add(noise3(wp.mul(21)).mul(0.38));
+    const up = normalize(normalWorldGeometry).y;
+    const edge = level.mul(-0.72);
+    g.moss.assign(smoothstep(edge.add(0.98), edge.add(1.14), up.mul(0.55).add(n.mul(0.62))).mul(smoothstep(0.025, 0.1, wp.y)));
+    const green = mix(vec3(0.022, 0.048, 0.004), vec3(0.12, 0.19, 0.016), noise3(wp.mul(52)))
+      .mul(noise3(wp.mul(190)).mul(0.9).add(0.55));
+    c.assign(mix(c, untinted(builder, green), g.moss));
+  };
+}
 
+function wetted(c, g) {
+  const wp = positionWorld;
+  const edge = wp.y.add(noise3(wp.mul(24)).sub(0.5).mul(0.026));
+  g.wet.assign(smoothstep(0.008, 0.05, edge).oneMinus());
+  const sunk = ramp(0.004, -0.04, wp.y);
+  c.mulAssign(mix(float(1), mix(float(0.56), float(0.9), sunk), g.wet));
+  // A faint film of algae settles on the deeper stones.
+  c.assign(mix(c, c.mul(vec3(0.93, 1.02, 0.86)), ramp(-0.04, -0.2, wp.y)));
+}
+
+// ---------------------------------------------------------------- materials
 /**
  * opts:
- *   triplanar {set, scale, tint, saturation, normal, rough}   scanned surface
- *   wet, moss (0..1)                      stone treatment
- *   sway {amp, flutter, weight}           wind; weight is a GLSL expression
- *   weather {silver, moss, tone, grime, lichen}   ageing driven by baked vertex data
- *   translucency (0..1)                   light glowing through leaves
- *   coverage                              keeps alpha-tested leaves full at distance
- *   fragmentPars, color, normal, rough    extra GLSL snippets
- *   vertexPars, vertex, uniforms, key
+ *   triplanar {set, scale, tint, saturation, contrast, normal, rough}
+ *   wet (bool), moss (0..1)                stone treatment
+ *   sway {amp, flutter, weight(position)}  wind
+ *   weather {silver, moss, tone, grime, lichen}   ageing from baked vertex data
+ *   translucency (0..1)                    light glowing through leaves
+ *   coverage                               keeps alpha-tested leaves full at distance
+ *   gloss                                  scales the highlights
+ *   upright                                the same soft normal on both faces
+ *   color(c, g)                            the material's own grain, editing colour c
+ *   roughness(g), normal()                 replace the roughness or normal
+ *   ownAo                                  apply g.ao set by color()
+ *   bounce (0..1)                          how much the measured bounced light counts
  */
-export function patch(material, opts = {}) {
-  const { triplanar, weather, uniforms: extra, ...o } = { wet: false, moss: 0, translucency: 0, ...opts };
-  const own = { ...(extra || {}) };
-  if (weather) {
-    const w = { silver: 0, moss: 0, tone: 0, grime: 0, lichen: 0, ...weather };
-    own.uWeather = { value: new THREE.Vector4(w.silver, w.moss, w.tone, w.grime) };
-    own.uLichen = { value: w.lichen };
-  }
-  if (triplanar) {
-    Object.assign(own, {
-      tTriColor: { value: triplanar.set.color },
-      tTriNormal: { value: triplanar.set.normal },
-      tTriArm: { value: triplanar.set.arm },
-      uTriScale: { value: triplanar.scale },
-      uTriTint: { value: new THREE.Color().setRGB(...(triplanar.tint || [1, 1, 1])) },
-      uTriSaturation: { value: triplanar.saturation ?? 1 },
-      uTriContrast: { value: triplanar.contrast ?? 1 },
-      uTriNormal: { value: triplanar.normal ?? 1 },
-      uTriRough: { value: triplanar.rough ?? 1 },
-    });
-  }
-  const key = JSON.stringify({ ...o, tri: !!triplanar, aged: !!weather, own: Object.keys(own) });
-  material.customProgramCacheKey = () => key;
-  material.onBeforeCompile = (shader) => {
-    Object.assign(shader.uniforms, shared, own);
-    let vs = shader.vertexShader;
-    let fs = shader.fragmentShader;
-
-    const sway = o.sway
-      ? /* glsl */ `
-        {
-          vec3 anchor = wp4.xyz;
-          #ifdef USE_INSTANCING
-            anchor = (modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
-          #endif
-          float w = ${o.sway.weight || '1.0'};
-          float ph = anchor.x * 1.3 + anchor.z * 0.9 + anchor.y * 0.7;
-          // Neighbouring leaves move together as a bough, then shiver on their own.
-          float bough = anchor.x * 0.9 + anchor.z * 0.7 + anchor.y * 0.5;
-          float gust = 0.3 + uWind;
-          vec3 off = vec3(
-            sin(uTime * 1.15 + bough) * 0.62 + sin(uTime * 2.4 + bough * 2.1) * 0.38,
-            sin(uTime * 1.6 + bough * 1.7) * 0.45,
-            cos(uTime * 0.93 + bough * 1.3) * 0.62) * ${(o.sway.amp ?? 0.02).toFixed(4)} * gust * w;
-          off += vec3(
-            sin(uTime * 5.1 + ph * 17.0 + wp4.x * 21.0),
-            sin(uTime * 4.3 + ph * 23.0 + wp4.z * 17.0),
-            cos(uTime * 4.7 + ph * 13.0 + wp4.y * 19.0)) * ${(o.sway.flutter ?? 0).toFixed(4)} * (0.2 + uWind) * w;
-          wp4.xyz += off;
-        }`
-      : '';
-
-    const shift = triplanar
-      ? /* glsl */ `
-        vTriShift = vec3(0.0);
-        #ifdef USE_INSTANCING
-          vTriShift = fract(instanceMatrix[3].xyz * vec3(7.31, 3.17, 5.93));
-        #endif`
-      : '';
-
-    vs = vs
-      .replace(
-        '#include <common>',
-        `#include <common>
-        varying vec3 vWPos;
-        varying vec3 vWNormal;
-        uniform float uTime, uWind;
-        ${triplanar ? 'varying vec3 vTriShift;' : ''}
-        ${weather ? 'attribute vec4 aWeather; varying vec4 vWeather; varying vec2 vMapUvPlain;' : ''}
-        ${o.vertexPars || ''}`,
-      )
-      .replace(
-        '#include <project_vertex>',
-        `vec4 wp4 = vec4(transformed, 1.0);
-        vec3 wn = objectNormal;
-        #ifdef USE_INSTANCING
-          // Undo any squashing of the instance before turning its normals.
-          mat3 inst = mat3(instanceMatrix);
-          wn = inst * (wn / vec3(dot(inst[0], inst[0]), dot(inst[1], inst[1]), dot(inst[2], inst[2])));
-          wp4 = instanceMatrix * wp4;
-        #endif
-        wp4 = modelMatrix * wp4;
-        ${sway}
-        ${shift}
-        vWPos = wp4.xyz;
-        vWNormal = normalize(mat3(modelMatrix) * wn);
-        ${weather ? 'vWeather = aWeather; vMapUvPlain = uv;' : ''}
-        ${o.vertex || ''}
-        vec4 mvPosition = viewMatrix * wp4;
-        gl_Position = projectionMatrix * mvPosition;`,
-      );
-
-    let color = '';
-    if (triplanar) color += TRIPLANAR_COLOR;
-    // A material's own grain is laid down before the weather acts on it.
-    if (weather) color += `${o.color || ''}\n${WEATHER_COLOR}`;
-    if (o.moss > 0) {
-      color += /* glsl */ `
-        {
-          float n = noise3(vWPos * 6.5) * 0.62 + noise3(vWPos * 21.0) * 0.38;
-          float up = normalize(vWNormal).y;
-          gMoss = smoothstep(${(0.98 - o.moss * 0.72).toFixed(3)}, ${(1.14 - o.moss * 0.72).toFixed(3)}, up * 0.55 + n * 0.62) * smoothstep(0.025, 0.1, vWPos.y);
-          vec3 moss = mix(vec3(0.022, 0.048, 0.004), vec3(0.12, 0.19, 0.016), noise3(vWPos * 52.0));
-          moss *= 0.55 + 0.9 * noise3(vWPos * 190.0);
-          diffuseColor.rgb = mix(diffuseColor.rgb, moss, gMoss);
-        }`;
-    }
-    if (o.wet) {
-      color += /* glsl */ `
-        {
-          float edge = vWPos.y + (noise3(vWPos * 24.0) - 0.5) * 0.026;
-          gWet = 1.0 - smoothstep(0.008, 0.05, edge);
-          float sunk = smoothstep(0.004, -0.04, vWPos.y);
-          diffuseColor.rgb *= mix(1.0, mix(0.56, 0.9, sunk), gWet);
-          // A faint film of algae settles on the deeper stones.
-          diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.93, 1.02, 0.86), smoothstep(-0.04, -0.2, vWPos.y));
-        }`;
-    }
-
-    fs = fs
-      .replace(
-        '#include <common>',
-        `#include <common>
-        varying vec3 vWPos;
-        varying vec3 vWNormal;
-        uniform vec3 uSunLight, uEnvTint;
-        vec3 gSunMask = vec3(1.0);
-        float gMoss = 0.0, gWet = 0.0;
-        float gAO = 1.0, gMetalLoss = 0.0;
-        ${triplanar ? `varying vec3 vTriShift;${TRIPLANAR_PARS}` : ''}
-        ${weather ? 'varying vec4 vWeather; varying vec2 vMapUvPlain; uniform vec4 uWeather; uniform float uLichen;' : ''}
-        ${NOISE_GLSL}
-        ${SUNMASK_GLSL}
-        ${o.fragmentPars || ''}`,
-      )
-      .replace('#include <color_fragment>', `#include <color_fragment>\n${weather ? '' : o.color || ''}\n${color}`)
-      .replace(
-        '#include <roughnessmap_fragment>',
-        `#include <roughnessmap_fragment>
-        ${triplanar ? 'roughnessFactor *= gTriRough;' : ''}
-        roughnessFactor = mix(roughnessFactor, 1.0, gMoss);
-        roughnessFactor = mix(roughnessFactor, 0.22, gWet * step(0.0, vWPos.y));
-        roughnessFactor = mix(roughnessFactor, 0.9, gMetalLoss);
-        ${o.rough || ''}`,
-      )
-      .replace('#include <metalnessmap_fragment>', '#include <metalnessmap_fragment>\nmetalnessFactor *= (1.0 - gMetalLoss) * (1.0 - gMoss);')
-      .replace('#include <lights_fragment_begin>', `gSunMask = sunMaskAt(vWPos);\n${LIGHTS_CHUNK}`)
-      .replace(
-        '#include <lights_fragment_maps>',
-        `#include <lights_fragment_maps>
-        #ifdef USE_ENVMAP
-          #ifdef RE_IndirectDiffuse
-            iblIrradiance *= uEnvTint;
-          #endif
-          #ifdef RE_IndirectSpecular
-            radiance *= uEnvTint;
-          #endif
-        #endif`,
-      );
-
-    let normalCode = '';
-    if (triplanar) normalCode += 'normal = normalize((viewMatrix * vec4(gTriNormal, 0.0)).xyz) * (gl_FrontFacing ? 1.0 : -1.0);\n';
-    if (triplanar || weather) {
-      fs = fs.replace(
-        '#include <lights_fragment_end>',
-        `#include <lights_fragment_end>
-        reflectedLight.indirectDiffuse *= gAO; reflectedLight.indirectSpecular *= gAO;
-        ${weather ? 'reflectedLight.directDiffuse *= mix(1.0, vWeather.x, 0.22); reflectedLight.directSpecular *= vWeather.x;' : ''}`,
-      );
-    }
-    if (o.gloss !== undefined) {
-      fs = fs.replace(
-        '#include <lights_fragment_end>',
-        `#include <lights_fragment_end>\nreflectedLight.directSpecular *= ${o.gloss.toFixed(3)}; reflectedLight.indirectSpecular *= ${o.gloss.toFixed(3)};`,
-      );
-    }
-    normalCode += o.normal || '';
-    if (normalCode) fs = fs.replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>\n${normalCode}`);
-
-    // Soft upright normals on both faces, for mosses made of many tiny blades.
-    if (o.upright) fs = fs.replace('#include <normal_fragment_begin>', '#include <normal_fragment_begin>\nnormal *= faceDirection;');
-
-    if (o.coverage) {
-      fs = fs.replace(
-        '#include <alphatest_fragment>',
-        `{
-          vec2 tc = vMapUv * vec2(textureSize(map, 0));
-          vec2 dx = dFdx(tc), dy = dFdy(tc);
-          float lod = max(0.0, 0.5 * log2(max(dot(dx, dx), dot(dy, dy))));
-          diffuseColor.a *= 1.0 + lod * 0.2;
-        }
-        #include <alphatest_fragment>`,
-      );
-    }
-    if (o.translucency > 0) {
-      fs = fs.replace(
-        '#include <emissivemap_fragment>',
-        `#include <emissivemap_fragment>
-        {
-          vec3 toEye = normalize(cameraPosition - vWPos);
-          float back = pow(clamp(dot(-toEye, uSunDir), 0.0, 1.0), 3.0);
-          float facingDown = smoothstep(0.25, -0.5, toEye.y);
-          // Transmitted light turns a leaf warmer and brighter than reflected light.
-          totalEmissiveRadiance += diffuseColor.rgb * vec3(1.15, 1.25, 0.55) * uSunLight * sunMaskAt(vWPos).r
-            * (0.035 + 0.24 * back + 0.11 * facingDown) * ${o.translucency.toFixed(3)};
-        }`,
-      );
-    }
-
-    shader.vertexShader = vs;
-    shader.fragmentShader = fs;
+function dressUp(material, opts) {
+  const { triplanar: tri, weather, wet, moss = 0, sway, translucency = 0, coverage, gloss, upright, color: grain, ownAo } = opts;
+  const shiny = material.isMeshStandardNodeMaterial;
+  const g = {
+    ao: property('float', 'gardenAo'),
+    moss: property('float', 'gardenMoss'),
+    wet: property('float', 'gardenWet'),
+    metalLoss: property('float', 'gardenMetalLoss'),
+    rough: property('float', 'gardenRough'),
   };
+  const surface = tri ? triplanar(tri) : null;
+  const aged = weather ? weathering(weather) : null;
+  const greened = moss > 0 ? mossed(moss) : null;
+  const painted = surface || aged || greened || wet || grain || opts.roughness;
+
+  if (painted) {
+    material.colorNode = Fn((builder) => {
+      g.ao.assign(1);
+      g.moss.assign(0);
+      g.wet.assign(0);
+      g.metalLoss.assign(0);
+      g.rough.assign(1);
+      const c = materialColor.rgb.toVar('gardenColor');
+      // A material's own grain is laid down before the weather acts on it.
+      if (grain && !aged) grain(c, g);
+      surface?.color(builder, c, g);
+      if (grain && aged) grain(c, g);
+      aged?.(builder, c, g);
+      greened?.(builder, c, g);
+      if (wet) wetted(c, g);
+      return vec4(c, 1);
+    })();
+  }
+
+  // Cut-out alpha travels separately, which the shadow pass also understands.
+  const cutOut = material.alphaTest > 0 && material.map;
+  if (cutOut) {
+    let alpha = painted ? texture(material.map).a : float(1);
+    if (coverage) {
+      const { width, height } = material.map.image;
+      const tc = uv().mul(vec2(width, height));
+      const dx = dFdx(tc), dy = dFdy(tc);
+      const lod = max(log2(max(dot(dx, dx), dot(dy, dy))).mul(0.5), 0);
+      alpha = alpha.mul(lod.mul(0.2).add(1));
+    }
+    material.opacityNode = alpha;
+  }
+
+  if (shiny && painted) {
+    let r = materialRoughness;
+    if (surface) r = r.mul(g.rough);
+    r = mix(r, float(1), g.moss);
+    r = mix(r, float(0.22), g.wet.mul(step(0, positionWorld.y)));
+    r = mix(r, float(0.9), g.metalLoss);
+    material.roughnessNode = opts.roughness ? opts.roughness(g) : r;
+    material.metalnessNode = materialMetalness.mul(g.metalLoss.oneMinus()).mul(g.moss.oneMinus());
+  }
+
+  if (opts.normal) material.normalNode = opts.normal();
+  else if (surface) material.normalNode = surface.normal();
+  else if (upright) material.normalNode = materialNormal.mul(faceDirection);
+
+  // Leaves are thin and let light through, so the probes shade them less.
+  const share = opts.bounce ?? (translucency > 0 ? 0.65 : 1);
+  if (!shiny) material.gardenBounce = share;
+  if (shiny) {
+    if (share !== 1) material.gardenBounceNode = float(share);
+    if (surface || aged || ownAo) material.gardenAoNode = g.ao;
+    if (aged) material.gardenShadeNode = attribute('aWeather', 'vec4').x;
+    if (gloss !== undefined) material.gardenGlossNode = float(gloss);
+  }
+
+  if (sway) material.positionNode = swaying(sway);
+
+  if (translucency > 0) {
+    const toEye = normalize(cameraPosition.sub(positionWorld));
+    const back = pow(clamp(dot(toEye.negate(), shared.uSunDir), 0, 1), 3);
+    const facingDown = ramp(0.25, -0.5, toEye.y);
+    // Transmitted light turns a leaf warmer and brighter than reflected light.
+    const through = diffuseColor.rgb.mul(vec3(1.15, 1.25, 0.55)).mul(shared.uSunLight).mul(sunMask(positionWorld).r)
+      .mul(back.mul(0.24).add(facingDown.mul(0.11)).add(0.035)).mul(translucency);
+    material.emissiveNode = materialEmissive.add(through);
+  }
   return material;
 }
 
-export const standard = (params, opts) => patch(new THREE.MeshStandardMaterial(params), opts);
+// Smooth cut-out edges come from the temporal anti-aliasing, not from MSAA.
+const settle = ({ alphaToCoverage, ...params }) => params;
+
+export const standard = (params, opts = {}) => dressUp(new GardenMaterial(settle(params)), opts);
+
+/** A matte material for foliage seen only from a distance. */
+export const matte = (params, opts = {}) => dressUp(new GardenMatte(settle(params)), opts);
 
 /** A material for a scanned model, using its own unwrapped textures. */
 export function scanned(model, params = {}, opts = {}) {

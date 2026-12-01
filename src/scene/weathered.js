@@ -1,11 +1,15 @@
 // The old, weathered materials worn by the Blender-built house and bridge.
 // Each reads the baked vertex data: shade, exposure, moss and board tone.
 import * as THREE from 'three';
-import { standard, textured } from '../core/shading.js';
+import { positionWorld, attribute, uv, vec2, vec3, float, mix, smoothstep, step, fract, length, atan } from 'three/tsl';
+import { standard, textured, noise3 } from '../core/shading.js';
 import { assets } from '../core/assets.js';
 import { stoneMaterial } from './stones.js';
 
 const rgb = (r, g, b) => new THREE.Color().setRGB(r, g, b);
+const wp = positionWorld;
+// Noise of the surface position, stretched along each axis by its own amount.
+const speckle = (x, y = x, z = x) => noise3(wp.mul(vec3(x, y, z)));
 
 export function weatheredMaterials() {
   const { darkplanks, planks, plaster, rooftile, tatami } = assets.tex;
@@ -27,8 +31,8 @@ export function weatheredMaterials() {
     );
 
   // Plain surfaces whose grain is made from noise.
-  const grained = (colour, params, grain, weather = {}) =>
-    standard({ color: colour, roughness: 0.8, metalness: 0, ...params }, { color: grain, weather });
+  const grained = (colour, params, pattern, weather = {}) =>
+    standard({ color: colour, roughness: 0.8, metalness: 0, ...params }, { color: pattern, weather });
 
   return {
     // ---- timber, silvering where sun and rain reach it
@@ -39,19 +43,19 @@ export function weatheredMaterials() {
     deck: wood(planks, rgb(1.12, 0.93, 0.77), { silver: 0.95, moss: 0.44, tone: 0.65, grime: 0.52 }, { envMapIntensity: 1.2 }),
     frame: wood(planks, rgb(1.0, 0.78, 0.63), { silver: 0.65, moss: 0.52, tone: 0.45, grime: 0.5 }, { envMapIntensity: 1.5 }),
     rail: wood(planks, rgb(1.05, 0.85, 0.69), { silver: 0.78, moss: 0.3, tone: 0.3, grime: 0.4 }, { envMapIntensity: 1.2 }),
-    endgrain: grained(rgb(0.16, 0.108, 0.068), { roughness: 0.95, envMapIntensity: 1.5 }, /* glsl */ `
-      {
-        // Cap coordinates are metres from the middle of the cut; the pith sits a
-        // little off it, differently for every timber.
-        float t = vWeather.w;
-        vec2 q = vMapUvPlain - vec2((t - 0.5) * 0.07, -0.015 - t * 0.075);
-        float wobble = noise3(vWPos * 31.0) * 0.006 + noise3(vWPos * 105.0) * 0.0018;
-        float ring = fract((length(q) + wobble) / 0.0085);
-        float late = smoothstep(0.5, 0.82, ring) * (1.0 - smoothstep(0.86, 1.0, ring));
-        float a = atan(q.y, q.x);
-        float split = smoothstep(0.78, 0.9, noise3(vec3(a * 11.0, vWPos.y * 2.0, vWPos.z * 9.0))) * smoothstep(0.012, 0.05, length(q));
-        diffuseColor.rgb *= (1.14 - 0.34 * late) * (1.0 - 0.55 * split) * (0.72 + 0.56 * noise3(vWPos * 210.0));
-      }`, { silver: 0.75, moss: 0.25, tone: 0.4, grime: 0.5 }),
+    endgrain: grained(rgb(0.16, 0.108, 0.068), { roughness: 0.95 }, (c) => {
+      // Cap coordinates are metres from the middle of the cut; the pith sits a
+      // little off it, differently for every timber.
+      const t = attribute('aWeather', 'vec4').w;
+      const q = uv().sub(vec2(t.sub(0.5).mul(0.07), t.mul(-0.075).sub(0.015))).toVar();
+      const wobble = speckle(31).mul(0.006).add(speckle(105).mul(0.0018));
+      const ring = fract(length(q).add(wobble).div(0.0085)).toVar();
+      const late = smoothstep(0.5, 0.82, ring).mul(smoothstep(0.86, 1.0, ring).oneMinus());
+      const a = atan(q.y, q.x);
+      const split = smoothstep(0.78, 0.9, noise3(vec3(a.mul(11), wp.y.mul(2), wp.z.mul(9))))
+        .mul(smoothstep(0.012, 0.05, length(q)));
+      c.mulAssign(late.mul(-0.34).add(1.14).mul(split.mul(-0.55).add(1)).mul(speckle(210).mul(0.56).add(0.72)));
+    }, { silver: 0.75, moss: 0.25, tone: 0.4, grime: 0.5 }),
 
     // ---- the roof
     tile: kawara([0.92, 1.0, 1.1], { moss: 0.62, tone: 0.9, grime: 0.55, lichen: 0.55 }),
@@ -61,16 +65,16 @@ export function weatheredMaterials() {
     mortar: earth([1.35, 1.36, 1.28], { moss: 0.4, grime: 0.75, tone: 0.2 }),
 
     // ---- walls and screens
-    plaster: earth([2.35, 1.68, 0.98], { moss: 0.12, grime: 0.45, tone: 0.1 }, { envMapIntensity: 1.3 }, {
-      color: /* glsl */ `
-        {
-          // Straw flecks in the clay and fine cracks where it has dried.
-          float straw = smoothstep(0.76, 0.86, noise3(vWPos * vec3(160.0, 55.0, 160.0)));
-          diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.45, 1.3, 0.85), straw * 0.7);
-          vec3 warp = vWPos * 5.5 + vec3(noise3(vWPos * 13.0), noise3(vWPos * 11.0 + 4.0), noise3(vWPos * 17.0 + 9.0)) * 0.65;
-          float line = 1.0 - smoothstep(0.0, 0.016, abs(noise3(warp) - 0.5));
-          diffuseColor.rgb *= 1.0 - 0.5 * line * smoothstep(0.52, 0.72, noise3(vWPos * 2.1 + 7.0));
-        }`,
+    plaster: earth([2.35, 1.68, 0.98], { moss: 0.12, grime: 0.45, tone: 0.1 }, {}, {
+      color: (c) => {
+        // Straw flecks in the clay and fine cracks where it has dried.
+        const straw = smoothstep(0.76, 0.86, speckle(160, 55, 160));
+        c.assign(mix(c, c.mul(vec3(1.45, 1.3, 0.85)), straw.mul(0.7)));
+        const warped = wp.mul(5.5)
+          .add(vec3(speckle(13), noise3(wp.mul(11).add(4)), noise3(wp.mul(17).add(9))).mul(0.65));
+        const line = smoothstep(0, 0.016, noise3(warped).sub(0.5).abs()).oneMinus();
+        c.mulAssign(float(1).sub(line.mul(0.5).mul(smoothstep(0.52, 0.72, noise3(wp.mul(2.1).add(7))))));
+      },
     }),
     inner: earth([1.5, 1.1, 0.68], { grime: 0.3 }, { emissive: '#7a3d10', emissiveIntensity: 0, envMapIntensity: 1.6 }),
 
@@ -79,31 +83,32 @@ export function weatheredMaterials() {
       { map: tatami.color, normalMap: tatami.normal, roughnessMap: tatami.arm, color: '#e0e4b4', emissive: '#4a2c08', emissiveIntensity: 0 },
       { weather: { tone: 0.2, grime: 0.3 } },
     ),
-    heri: grained(rgb(0.022, 0.034, 0.022), { roughness: 0.95 }, 'diffuseColor.rgb *= 0.55 + 0.9 * noise3(vWPos * vec3(520.0, 200.0, 520.0)) + step(0.5, fract((vWPos.x + vWPos.z) * 90.0)) * 0.35;'),
-    ash: grained(rgb(0.2, 0.19, 0.17), { roughness: 1 }, 'diffuseColor.rgb *= 0.65 + 0.7 * noise3(vWPos * 210.0);'),
-    cushion: grained(rgb(0.02, 0.034, 0.085), { roughness: 0.98 }, /* glsl */ `
-      diffuseColor.rgb *= 0.6 + 0.5 * noise3(vWPos * vec3(430.0, 90.0, 430.0)) + 0.35 * noise3(vWPos * 22.0);`),
-    clay: grained(rgb(0.1, 0.047, 0.028), { roughness: 0.34 }, 'diffuseColor.rgb *= 0.55 + 0.7 * noise3(vWPos * 150.0) + 0.35 * noise3(vWPos * 31.0);'),
-    celadon: grained(rgb(0.29, 0.44, 0.34), { roughness: 0.14 }, 'diffuseColor.rgb *= 0.82 + 0.36 * noise3(vWPos * 34.0);'),
-    bamboo: grained(rgb(0.34, 0.25, 0.095), { roughness: 0.45 }, 'diffuseColor.rgb *= 0.6 + 0.6 * noise3(vWPos * vec3(24.0, 60.0, 24.0)) + 0.2 * noise3(vWPos * 260.0);', { grime: 0.5, tone: 0.4 }),
-    leaf: grained(rgb(0.05, 0.17, 0.012), { roughness: 0.5, side: THREE.DoubleSide }, ''),
+    heri: grained(rgb(0.022, 0.034, 0.022), { roughness: 0.95 }, (c) =>
+      c.mulAssign(speckle(520, 200, 520).mul(0.9).add(0.55).add(step(0.5, fract(wp.x.add(wp.z).mul(90))).mul(0.35)))),
+    ash: grained(rgb(0.2, 0.19, 0.17), { roughness: 1 }, (c) => c.mulAssign(speckle(210).mul(0.7).add(0.65))),
+    cushion: grained(rgb(0.02, 0.034, 0.085), { roughness: 0.98 }, (c) =>
+      c.mulAssign(speckle(430, 90, 430).mul(0.5).add(0.6).add(speckle(22).mul(0.35)))),
+    clay: grained(rgb(0.1, 0.047, 0.028), { roughness: 0.34 }, (c) =>
+      c.mulAssign(speckle(150).mul(0.7).add(0.55).add(speckle(31).mul(0.35)))),
+    celadon: grained(rgb(0.29, 0.44, 0.34), { roughness: 0.14 }, (c) => c.mulAssign(speckle(34).mul(0.36).add(0.82))),
+    bamboo: grained(rgb(0.34, 0.25, 0.095), { roughness: 0.45 }, (c) =>
+      c.mulAssign(speckle(24, 60, 24).mul(0.6).add(0.6).add(speckle(260).mul(0.2))), { grime: 0.5, tone: 0.4 }),
+    leaf: grained(rgb(0.05, 0.17, 0.012), { roughness: 0.5, side: THREE.DoubleSide }),
 
     // ---- metals
-    iron: grained(rgb(0.035, 0.028, 0.024), { roughness: 0.55, metalness: 0.75 }, /* glsl */ `
-      {
-        float rust = smoothstep(0.46, 0.72, noise3(vWPos * 75.0) * 0.65 + noise3(vWPos * 230.0) * 0.35);
-        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.16, 0.055, 0.018), rust);
-        gWet = 0.0;
-        gMetalLoss = rust;
-      }`, { grime: 0.5 }),
-    bronze: grained(rgb(0.16, 0.11, 0.058), { roughness: 0.42, metalness: 0.8 }, /* glsl */ `
-      {
-        // Verdigris gathers in the hollows and runs down from them.
-        float film = noise3(vWPos * 26.0) * 0.6 + noise3(vWPos * vec3(110.0, 30.0, 110.0)) * 0.4;
-        float green = smoothstep(0.52, 0.82, film + (0.85 - vWeather.x) * 0.5);
-        diffuseColor.rgb = mix(diffuseColor.rgb * (0.7 + 0.6 * noise3(vWPos * 190.0)), vec3(0.075, 0.15, 0.115), green * 0.85);
-        gMetalLoss = green * 0.8;
-      }`, { grime: 0.35 }),
+    iron: grained(rgb(0.035, 0.028, 0.024), { roughness: 0.55, metalness: 0.75 }, (c, g) => {
+      const rust = smoothstep(0.46, 0.72, speckle(75).mul(0.65).add(speckle(230).mul(0.35))).toVar();
+      c.assign(mix(c, vec3(0.16, 0.055, 0.018), rust));
+      g.metalLoss.assign(rust);
+    }, { grime: 0.5 }),
+    bronze: grained(rgb(0.16, 0.11, 0.058), { roughness: 0.42, metalness: 0.8 }, (c, g) => {
+      // Verdigris gathers in the hollows and runs down from them.
+      const film = speckle(26).mul(0.6).add(speckle(110, 30, 110).mul(0.4));
+      const hollow = float(0.85).sub(attribute('aWeather', 'vec4').x);
+      const green = smoothstep(0.52, 0.82, film.add(hollow.mul(0.5))).toVar();
+      c.assign(mix(c.mul(speckle(190).mul(0.6).add(0.7)), vec3(0.075, 0.15, 0.115), green.mul(0.85)));
+      g.metalLoss.assign(green.mul(0.8));
+    }, { grime: 0.35 }),
     stone: stoneMaterial({ scale: 1.5, tint: [1.35, 1.3, 1.18], saturation: 0.5, weather: { moss: 0.75, grime: 0.55 }, wet: true }),
   };
 }

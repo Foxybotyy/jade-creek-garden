@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { vec3, float, mix, dot } from 'three/tsl';
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import { standard, scanned } from '../core/shading.js';
 import { assets } from '../core/assets.js';
@@ -28,7 +29,15 @@ export function rockGeometry(detail, seed, amp = 0.2, fine = 0.025) {
 const dummy = new THREE.Object3D();
 
 export function instanced(geo, mat, items, { cast = false, receive = true } = {}) {
-  const mesh = new THREE.InstancedMesh(geo, mat, items.length);
+  // Each instance's origin, which the wind and the stone mapping key off. The
+  // vertex data itself is shared between all the patches that use a shape.
+  const own = new THREE.BufferGeometry();
+  own.index = geo.index;
+  Object.assign(own.attributes, geo.attributes);
+  const anchor = new Float32Array(items.length * 3);
+  items.forEach((it, i) => anchor.set([it.x, it.y, it.z], i * 3));
+  own.setAttribute('aAnchor', new THREE.InstancedBufferAttribute(anchor, 3));
+  const mesh = new THREE.InstancedMesh(own, mat, items.length);
   items.forEach((it, i) => {
     dummy.position.set(it.x, it.y, it.z);
     dummy.rotation.set(it.rx || 0, it.ry || 0, it.rz || 0, 'YXZ');
@@ -96,7 +105,7 @@ export function createStones() {
     const mat = scanned(model, { color, roughness: 1 }, {
       wet: true,
       moss: 0.46,
-      color: `diffuseColor.rgb = mix(vec3(dot(diffuseColor.rgb, vec3(0.2126, 0.7152, 0.0722))), diffuseColor.rgb, ${saturation.toFixed(2)}) * 1.2;`,
+      color: (c) => c.assign(mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, float(saturation)).mul(1.2)),
     });
     return model.parts.map((part) => ({
       mat,
@@ -132,7 +141,7 @@ export function createStones() {
       });
     }
   }
-  for (const v of variants) if (v.items.length) group.add(patches(v.geo, v.mat, v.items, 12, { cast: true }));
+  for (const v of variants) if (v.items.length) group.add(patches(v.geo, v.mat, v.items, 24, { cast: true }));
 
   // Loose pebbles over the scanned gravel bed, coloured like the river stones in it.
   const palette = ['#bfb4a2', '#8f8a86', '#77706f', '#d8d0c0', '#a67e5c', '#8a6e66', '#9b9a92', '#e8e2d4', '#5e5a57', '#9d6a4e', '#a89f8c', '#7d8478']
@@ -164,9 +173,9 @@ export function createStones() {
   scatter(-14, -3.5, 0.095, 1.05);
   scatter(-22, -14, 0.17, 1.6);
   scatter(6.6, 11, 0.13, 1.4);
-  fine.forEach((items, i) => underwater.add(patches(rockGeometry(3, 80 + i, 0.2, 0.015), pebbleMat, items, 4)));
+  fine.forEach((items, i) => underwater.add(patches(rockGeometry(3, 80 + i, 0.2, 0.015), pebbleMat, items, 5.5)));
   // (Small stones further than this from the viewer are lost under the water anyway.)
-  coarse.forEach((items, i) => underwater.add(within(15, patches(rockGeometry(1, 90 + i, 0.22, 0), pebbleMat, items, 5))));
+  coarse.forEach((items, i) => underwater.add(within(15, patches(rockGeometry(1, 90 + i, 0.22, 0), pebbleMat, items, 8))));
 
   // Flat granite stepping stones, and the broad shoe stone below the veranda.
   const stepMat = stoneMaterial({ scale: 1.5, tint: [1.4, 1.35, 1.25], saturation: 0.35, moss: 0.2 });
