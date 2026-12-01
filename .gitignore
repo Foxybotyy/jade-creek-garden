@@ -7,6 +7,11 @@ publish/
 # Raw downloads (rebuilt with `npm run assets`)
 assets-src/
 
+# Blender working files (rebuilt with `npm run models`)
+*.blend
+*.blend1
+__pycache__/
+
 # Local-only
 backup-v1/
 .claude/

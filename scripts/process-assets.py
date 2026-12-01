@@ -365,8 +365,10 @@ def environment():
 
 
 def main():
-    if OUT.exists():
-        shutil.rmtree(OUT)
+    # Rebuild only what this script owns; the Blender models live in assets/built.
+    for folder in ('tex', 'models', 'leaves', 'hdr'):
+        if (OUT / folder).exists():
+            shutil.rmtree(OUT / folder)
     textures()
     models()
     subprocess.run(['node', str(ROOT / 'scripts' / 'simplify-rocks.mjs')], check=True)

@@ -3,9 +3,13 @@
 An interactive Three.js scene: a shallow creek in a Japanese woodland garden in early summer.
 
 **[Visit the garden](https://jade-creek-garden.vercel.app)** (desktop browser with a good graphics
-card; about 32 MB to load).
+card; about 45 MB of assets before compression).
 
 ![The tea house beside the creek](previews/2-tea-house.jpg)
+
+![The weathered veranda in late afternoon](previews/4-tea-house-close.jpg)
+
+![The old cedar footbridge](previews/5-bridge-close.jpg)
 
 ![Blue dusk from the bridge](previews/3-blue-dusk.jpg)
 
@@ -51,6 +55,20 @@ npm run build
 then writes `publish/the-jade-creek.html` and `publish/files.json`, used to publish the claude.ai page.
 Adding `?debug` to the address exposes `window.__garden` for jumping to a view or a moment in the glide.
 
+### The Blender models
+
+The tea house and bridge are modelled in code for Blender 5.x (`blender/`). Soft shadow, weather
+exposure and moss growth are baked into their vertices, and the result is exported to
+`public/assets/built/`. To change them, edit the Python files and run:
+
+```powershell
+npm run models
+```
+
+This runs Blender in the background and also saves `blender/jade-garden.blend` for viewing. Set the
+`BLENDER` environment variable if Blender is installed somewhere unusual. The web materials that
+weather these models are in `src/scene/weathered.js`.
+
 ### Assets
 
 `public/assets/` holds the web-ready files. To rebuild them from scratch (downloads about 145 MB into
@@ -69,6 +87,7 @@ npm run assets
 | `src/core/assets.js` | Loading of textures, models, leaves and the forest panorama |
 | `src/scene/water.js` | Water surface, reflections, current around rocks, drifting bubbles |
 | `src/scene/` | Stones, ground, bridge, tea house, lantern, plants, maple leaf, sky and fireflies |
+| `blender/` | Tea house, roof and bridge models, vertex baking and export |
 | `src/render/pipeline.js` | Caustics, contact shadows, bloom and colour grade |
 | `src/atmosphere.js` | Time-of-day keyframes |
 | `src/camera.js` | Opening glide and viewpoints |

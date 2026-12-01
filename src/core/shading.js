@@ -94,7 +94,7 @@ uniform sampler2D tTriColor, tTriNormal, tTriArm;
 uniform vec3 uTriTint;
 uniform float uTriScale, uTriSaturation, uTriContrast, uTriNormal, uTriRough;
 vec3 gTriNormal = vec3(0.0, 1.0, 0.0);
-float gTriRough = 1.0, gAO = 1.0;
+float gTriRough = 1.0;
 `;
 
 const TRIPLANAR_COLOR = /* glsl */ `
@@ -111,6 +111,7 @@ const TRIPLANAR_COLOR = /* glsl */ `
   diffuseColor.rgb *= c * uTriTint;
   vec3 arm = texture2D(tTriArm, ux).rgb * bw.x + texture2D(tTriArm, uy).rgb * bw.y + texture2D(tTriArm, uz).rgb * bw.z;
   gAO = mix(1.0, arm.r, 0.85);
+
   gTriRough = arm.g * uTriRough;
   vec3 nx = texture2D(tTriNormal, ux).xyz * 2.0 - 1.0;
   vec3 ny = texture2D(tTriNormal, uy).xyz * 2.0 - 1.0;
@@ -120,6 +121,39 @@ const TRIPLANAR_COLOR = /* glsl */ `
   vec3 ty = vec3(ny.xy + wn.xz, abs(ny.z) * wn.y);
   vec3 tz = vec3(nz.xy + wn.xy, abs(nz.z) * wn.z);
   gTriNormal = normalize(tx.zyx * bw.x + ty.xzy * bw.y + tz.xyz * bw.z);
+}
+`;
+
+// Ageing for meshes that carry baked (shade, exposure, moss, tone) per vertex.
+const WEATHER_COLOR = /* glsl */ `
+{
+  float shade = vWeather.x, open = vWeather.y, growth = vWeather.z;
+  diffuseColor.rgb *= 1.0 + (vWeather.w - 0.5) * uWeather.z;
+
+  // Sun and rain bleach exposed wood to a silver grey, in streaks.
+  float streak = noise3(vWPos * vec3(11.0, 2.4, 11.0)) * 0.65 + noise3(vWPos * 37.0) * 0.35;
+  float lum = dot(diffuseColor.rgb, vec3(0.2126, 0.7152, 0.0722));
+  vec3 grey = vec3(lum * 1.65 + 0.028) * vec3(0.97, 1.0, 1.02);
+  float silver = clamp(uWeather.x * smoothstep(0.08, 0.85, open) * (0.35 + 1.25 * streak), 0.0, 0.94);
+  diffuseColor.rgb = mix(diffuseColor.rgb, grey, silver);
+
+  // Dirt settles into joints and washes down beneath them.
+  float run = noise3(vWPos * vec3(19.0, 1.7, 19.0));
+  float dirt = (1.0 - smoothstep(0.3, 0.95, shade)) * (0.45 + 1.1 * run) + smoothstep(0.58, 0.82, run) * 0.28;
+  diffuseColor.rgb *= 1.0 - clamp(dirt * uWeather.w * 0.75, 0.0, 0.7) * vec3(0.82, 0.9, 1.0);
+
+  // Pale lichen blooms in rough discs.
+  float bloom = noise3(vWPos * 7.5 + 3.0) * 0.7 + noise3(vWPos * 31.0) * 0.3;
+  float lichen = uLichen * smoothstep(0.66, 0.74, bloom) * smoothstep(0.3, 0.8, open) * smoothstep(0.35, 0.65, noise3(vWPos * 105.0));
+  diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.34, 0.38, 0.27), lichen);
+
+  float clumps = noise3(vWPos * 11.0) * 0.55 + noise3(vWPos * 39.0) * 0.3 + noise3(vWPos * 120.0) * 0.15;
+  gMoss = smoothstep(0.66, 0.84, growth * uWeather.y * 0.85 + clumps * 0.75) * step(0.001, uWeather.y);
+  vec3 moss = mix(vec3(0.018, 0.04, 0.004), vec3(0.11, 0.17, 0.014), noise3(vWPos * 58.0));
+  moss = mix(moss, vec3(0.2, 0.2, 0.025), smoothstep(0.6, 0.85, noise3(vWPos * 9.0 + 21.0)) * 0.7);
+  moss *= 0.55 + 0.9 * noise3(vWPos * 210.0);
+  diffuseColor.rgb = mix(diffuseColor.rgb, moss, gMoss);
+  gAO = min(gAO, mix(1.0, shade, 0.7));
 }
 `;
 
@@ -133,14 +167,20 @@ const LIGHTS_CHUNK = THREE.ShaderChunk.lights_fragment_begin.replace(
  *   triplanar {set, scale, tint, saturation, normal, rough}   scanned surface
  *   wet, moss (0..1)                      stone treatment
  *   sway {amp, flutter, weight}           wind; weight is a GLSL expression
+ *   weather {silver, moss, tone, grime, lichen}   ageing driven by baked vertex data
  *   translucency (0..1)                   light glowing through leaves
  *   coverage                              keeps alpha-tested leaves full at distance
  *   fragmentPars, color, normal, rough    extra GLSL snippets
  *   vertexPars, vertex, uniforms, key
  */
 export function patch(material, opts = {}) {
-  const { triplanar, uniforms: extra, ...o } = { wet: false, moss: 0, translucency: 0, ...opts };
+  const { triplanar, weather, uniforms: extra, ...o } = { wet: false, moss: 0, translucency: 0, ...opts };
   const own = { ...(extra || {}) };
+  if (weather) {
+    const w = { silver: 0, moss: 0, tone: 0, grime: 0, lichen: 0, ...weather };
+    own.uWeather = { value: new THREE.Vector4(w.silver, w.moss, w.tone, w.grime) };
+    own.uLichen = { value: w.lichen };
+  }
   if (triplanar) {
     Object.assign(own, {
       tTriColor: { value: triplanar.set.color },
@@ -154,7 +194,7 @@ export function patch(material, opts = {}) {
       uTriRough: { value: triplanar.rough ?? 1 },
     });
   }
-  const key = JSON.stringify({ ...o, tri: !!triplanar, own: Object.keys(own) });
+  const key = JSON.stringify({ ...o, tri: !!triplanar, aged: !!weather, own: Object.keys(own) });
   material.customProgramCacheKey = () => key;
   material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, shared, own);
@@ -201,6 +241,7 @@ export function patch(material, opts = {}) {
         varying vec3 vWNormal;
         uniform float uTime, uWind;
         ${triplanar ? 'varying vec3 vTriShift;' : ''}
+        ${weather ? 'attribute vec4 aWeather; varying vec4 vWeather; varying vec2 vMapUvPlain;' : ''}
         ${o.vertexPars || ''}`,
       )
       .replace(
@@ -218,6 +259,7 @@ export function patch(material, opts = {}) {
         ${shift}
         vWPos = wp4.xyz;
         vWNormal = normalize(mat3(modelMatrix) * wn);
+        ${weather ? 'vWeather = aWeather; vMapUvPlain = uv;' : ''}
         ${o.vertex || ''}
         vec4 mvPosition = viewMatrix * wp4;
         gl_Position = projectionMatrix * mvPosition;`,
@@ -225,6 +267,8 @@ export function patch(material, opts = {}) {
 
     let color = '';
     if (triplanar) color += TRIPLANAR_COLOR;
+    // A material's own grain is laid down before the weather acts on it.
+    if (weather) color += `${o.color || ''}\n${WEATHER_COLOR}`;
     if (o.moss > 0) {
       color += /* glsl */ `
         {
@@ -257,20 +301,24 @@ export function patch(material, opts = {}) {
         uniform vec3 uSunLight, uEnvTint;
         vec3 gSunMask = vec3(1.0);
         float gMoss = 0.0, gWet = 0.0;
+        float gAO = 1.0, gMetalLoss = 0.0;
         ${triplanar ? `varying vec3 vTriShift;${TRIPLANAR_PARS}` : ''}
+        ${weather ? 'varying vec4 vWeather; varying vec2 vMapUvPlain; uniform vec4 uWeather; uniform float uLichen;' : ''}
         ${NOISE_GLSL}
         ${SUNMASK_GLSL}
         ${o.fragmentPars || ''}`,
       )
-      .replace('#include <color_fragment>', `#include <color_fragment>\n${o.color || ''}\n${color}`)
+      .replace('#include <color_fragment>', `#include <color_fragment>\n${weather ? '' : o.color || ''}\n${color}`)
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
         ${triplanar ? 'roughnessFactor *= gTriRough;' : ''}
         roughnessFactor = mix(roughnessFactor, 1.0, gMoss);
         roughnessFactor = mix(roughnessFactor, 0.22, gWet * step(0.0, vWPos.y));
+        roughnessFactor = mix(roughnessFactor, 0.9, gMetalLoss);
         ${o.rough || ''}`,
       )
+      .replace('#include <metalnessmap_fragment>', '#include <metalnessmap_fragment>\nmetalnessFactor *= (1.0 - gMetalLoss) * (1.0 - gMoss);')
       .replace('#include <lights_fragment_begin>', `gSunMask = sunMaskAt(vWPos);\n${LIGHTS_CHUNK}`)
       .replace(
         '#include <lights_fragment_maps>',
@@ -286,11 +334,13 @@ export function patch(material, opts = {}) {
       );
 
     let normalCode = '';
-    if (triplanar) {
-      normalCode += 'normal = normalize((viewMatrix * vec4(gTriNormal, 0.0)).xyz);\n';
+    if (triplanar) normalCode += 'normal = normalize((viewMatrix * vec4(gTriNormal, 0.0)).xyz) * (gl_FrontFacing ? 1.0 : -1.0);\n';
+    if (triplanar || weather) {
       fs = fs.replace(
         '#include <lights_fragment_end>',
-        '#include <lights_fragment_end>\nreflectedLight.indirectDiffuse *= gAO; reflectedLight.indirectSpecular *= gAO;',
+        `#include <lights_fragment_end>
+        reflectedLight.indirectDiffuse *= gAO; reflectedLight.indirectSpecular *= gAO;
+        ${weather ? 'reflectedLight.directDiffuse *= mix(1.0, vWeather.x, 0.22); reflectedLight.directSpecular *= vWeather.x;' : ''}`,
       );
     }
     if (o.gloss !== undefined) {

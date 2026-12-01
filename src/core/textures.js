@@ -26,6 +26,27 @@ export function shojiTexture() {
   grad.addColorStop(1, '#cdbd9c');
   g.fillStyle = grad;
   g.fillRect(0, 0, 256, 512);
+  // Cloudy unevenness where the pulp settled, and a few age spots.
+  for (let i = 0; i < 90; i++) {
+    const x = r() * 256, y = r() * 512, rad = r.range(8, 46);
+    const cloud = g.createRadialGradient(x, y, 0, x, y, rad);
+    const tint = r() < 0.55 ? '255,250,235' : '150,120,76';
+    cloud.addColorStop(0, `rgba(${tint},${r.range(0.05, 0.16)})`);
+    cloud.addColorStop(1, `rgba(${tint},0)`);
+    g.fillStyle = cloud;
+    g.fillRect(x - rad, y - rad, rad * 2, rad * 2);
+  }
+  // Long mulberry fibres.
+  for (let i = 0; i < 130; i++) {
+    g.strokeStyle = `rgba(130,102,62,${r.range(0.06, 0.18)})`;
+    g.lineWidth = r.range(0.35, 0.8);
+    const x = r() * 256, y = r() * 512, a = r() * 6.3, l = r.range(7, 22);
+    g.beginPath();
+    g.moveTo(x, y);
+    g.quadraticCurveTo(x + Math.cos(a + 0.7) * l * 0.6, y + Math.sin(a + 0.7) * l * 0.6, x + Math.cos(a) * l, y + Math.sin(a) * l);
+    g.stroke();
+  }
+  g.lineWidth = 1;
   for (let i = 0; i < 1400; i++) {
     g.strokeStyle = r() < 0.5 ? 'rgba(255,255,255,0.35)' : 'rgba(140,115,75,0.16)';
     const x = r() * 256, y = r() * 512, a = r() * 6.3, l = r.range(2, 11);

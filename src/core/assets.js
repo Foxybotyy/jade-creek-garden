@@ -2,13 +2,14 @@
 // scripts/process-assets.py writes into public/assets/.
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { loadBuilt } from '../scene/built.js';
 
 const ROOT = './assets/';
 const TILING = ['gravel', 'rocks', 'litter', 'lichen', 'maplebark', 'cedarbark', 'planks', 'darkplanks', 'rooftile', 'plaster', 'tatami'];
 const LEAVES = ['maple', 'spray', 'shrub'];
 const MODELS = ['rock_moss_set_01', 'rock_moss_set_02', 'fern_02', 'moss_01', 'shrub_sorrel_01'];
 
-export const assets = { tex: {}, leaves: {}, models: {}, hdr: null };
+export const assets = { tex: {}, leaves: {}, models: {}, built: {}, hdr: null };
 
 async function texture(path, { color = false, flip = true, repeat = true } = {}) {
   const response = await fetch(ROOT + path);
@@ -122,6 +123,7 @@ export async function loadAssets(onProgress) {
   }
   for (const name of MODELS) track(model(name).then((m) => (assets.models[name] = m)));
   track(environment().then((t) => (assets.hdr = t)));
+  for (const name of ['teahouse', 'bridge']) track(loadBuilt(name).then((m) => (assets.built[name] = m)));
   await Promise.all(jobs);
   return assets;
 }
