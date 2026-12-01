@@ -1,0 +1,14 @@
+# Installed and generated
+node_modules/
+dist/
+publish/
+*.log
+
+# Raw downloads (rebuilt with `npm run assets`)
+assets-src/
+
+# Local-only
+backup-v1/
+.claude/
+.vercel
+.env*

@@ -1,0 +1,13 @@
+# Only the sources the build needs are uploaded.
+node_modules
+dist
+publish
+assets-src
+backup-v1
+previews
+scripts
+jade-creek.html
+open-garden.cmd
+.claude
+.env*
+*.log

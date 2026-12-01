@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>The Jade Creek</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='%234f8f63'/%3E%3C/svg%3E" />
+</head>
+<body>
+  <canvas id="view" aria-label="A shallow creek in a Japanese woodland garden. Drag to look around."></canvas>
+  <div id="veil" aria-hidden="true"></div>
+  <p id="loading" role="status">Filling the creek…</p>
+
+  <section id="welcome" hidden>
+    <p class="eyebrow">Early summer in a woodland garden</p>
+    <h1>The Jade Creek</h1>
+    <div class="actions">
+      <button id="begin" class="primary" type="button">Step into the garden</button>
+      <button id="quiet" type="button">Enter without sound</button>
+    </div>
+    <p class="note">Best with headphones</p>
+  </section>
+
+  <button id="skip" type="button" hidden>Skip the glide</button>
+
+  <nav id="controls" aria-label="Garden controls" hidden>
+    <div class="places" role="group" aria-label="Where to explore from">
+      <button type="button" data-spot="creek" aria-pressed="false">Creek</button>
+      <button type="button" data-spot="bridge" aria-pressed="false">Bridge</button>
+      <button type="button" data-spot="veranda" aria-pressed="false">Veranda</button>
+    </div>
+    <div class="time">
+      <label for="time">Time of day <output id="timeLabel">Dappled afternoon</output></label>
+      <input id="time" type="range" min="0" max="1000" value="0" />
+      <div class="ends" aria-hidden="true"><span>Afternoon</span><span>Blue dusk</span></div>
+    </div>
+    <div class="extras">
+      <button id="sound" type="button" aria-pressed="true">Sound on</button>
+      <button id="replay" type="button">Replay glide</button>
+    </div>
+  </nav>
+  <p id="hint" hidden>Drag to look · Scroll to move · H hides the controls</p>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
